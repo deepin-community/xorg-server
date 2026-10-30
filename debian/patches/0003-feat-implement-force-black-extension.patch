@@ -88,10 +88,10 @@ index f15a15a..bca8361 100644
  libXext_la_SOURCES =		$(BUILTIN_SRCS)
 diff --git a/Xext/forceblack.c b/Xext/forceblack.c
 new file mode 100644
-index 0000000..9c490bd
+index 0000000..59b679f
 --- /dev/null
 +++ b/Xext/forceblack.c
-@@ -0,0 +1,627 @@
+@@ -0,0 +1,1103 @@
 +// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 +//
 +// SPDX-License-Identifier: MIT
@@ -122,6 +122,19 @@ index 0000000..9c490bd
 + *   - screen_priv->queue_vblank (Present)   : redirect to fake timer vblank
 + *                                              while CRTC is off.
 + * Each wrapper swallows the "on"/unblank transition while a claim is held.
++ *
++ * Two blackout strategies are provided; the client chooses which to use:
++ *   method 0 (DPMS-off): turn the CRTC off through the kernel connector
++ *     DPMS property (backlight + link off).  Hardware vblank stops, so
++ *     Present queue_vblank is redirected to a fake timer.  Some drivers
++ *     throttle GLX swap buffers to ~1fps while a CRTC is off.
++ *   method 1 (gamma LUT): push every CRTC's output ramp (gamma LUT) to
++ *     all-zero, which displays pure black while the CRTC, its link and its
++ *     vblank keep running.  The framebuffer is untouched, so every read
++ *     path (XGetImage, XShmGetImage, XCopyArea, DRI3) still returns the
++ *     real desktop — screenshots and screen recording are unaffected.
++ *     DPMS requests are swallowed, and the hardware cursor (a separate
++ *     plane the ramp does not reach) is replaced by an invisible one.
 + */
 +
 +#ifdef HAVE_DIX_CONFIG_H
@@ -140,6 +153,10 @@ index 0000000..9c490bd
 +#include "extinit.h"
 +#include "client.h"
 +#include "randrstr.h"
++#include "cursorstr.h"
++#include "cursor.h"
++#include "inputstr.h"
++#include "dixevents.h"
 +
 +/* Weak reference: avoids creating a link-time dependency from libXext to
 + * librandr.  If randr is present, the symbol resolves at link time; if not
@@ -167,6 +184,7 @@ index 0000000..9c490bd
 +    struct _ForceBlackClient *next;
 +    ScreenPtr screen;
 +    ClientPtr client;
++    BYTE method;              /* ForceBlackMethodDpms / ForceBlackMethodGamma */
 +    XID resource;
 +} ForceBlackClientRec, *ForceBlackClientPtr;
 +
@@ -175,20 +193,44 @@ index 0000000..9c490bd
 +                                            uint64_t, uint64_t);
 +typedef void (*fb_present_abort_vblank_ptr)(ScreenPtr, WindowPtr, RRCrtcPtr,
 +                                            uint64_t, uint64_t);
++/* Strategy: binds a blackout method to the hardware it applies to.
++ * Adding a new strategy = define a new ForceBlackStrategyOps, add it to
++ * forceBlackStrategies[].  No other call sites need to change. */
++typedef struct _ForceBlackStrategyOps {
++    const char *name;
++    Bool (*detect)(ScreenPtr pScreen);    /* TRUE if this strategy applies here */
++    Bool (*apply)(ScreenPtr pScreen);     /* apply blackout; FALSE = try next */
++    void (*release)(ScreenPtr pScreen);   /* undo apply */
++    void (*reapply)(ScreenPtr pScreen);   /* re-apply after a modeset */
++    Bool swallow_all;                     /* swallow ALL SaveScreen/DPMS calls */
++    Bool redirect_vblank;                 /* redirect vblank to fake timer */
++    Bool redirect_cursor;                 /* replace cursor with invisible one */
++} ForceBlackStrategyOps;
 +
 +typedef struct {
 +    ForceBlackClientPtr clients;       /* head of claim list; non-NULL => active */
 +    Bool active;                       /* cached: (clients != NULL) */
++    const ForceBlackStrategyOps *strategy; /* active strategy, NULL when inactive */
 +    SaveScreenProcPtr SaveScreen;       /* original hook */
 +    DPMSProcPtr DPMS;                   /* original hook (may be NULL) */
 +    RRCrtcSetProcPtr rrCrtcSet;         /* original RandR hook (may be NULL) */
++    RRCrtcSetGammaProcPtr rrCrtcSetGamma; /* original RandR gamma hook (may be NULL) */
++    DisplayCursorProcPtr DisplayCursor; /* original DIX cursor hook (may be NULL) */
 +    fb_present_queue_vblank_ptr present_queue_vblank;  /* original Present hook */
 +    fb_present_abort_vblank_ptr present_abort_vblank;  /* original Present hook */
 +    uint32_t vblank_fps;              /* requested fake vblank rate, 0 = default */
++    CARD16 *gammaSaved;               /* client ramps: gammaNumCrtcs * 3 * gammaSize */
++    CARD16 *gammaZeros;               /* 3 * gammaSize zeros, pushed while black */
++    int gammaNumCrtcs;
++    int gammaSize;
++    CursorPtr blankCursor;            /* invisible cursor shown while black */
 +} ForceBlackScreenRec, *ForceBlackScreenPtr;
 +
 +#define GetFBPriv(s) ((ForceBlackScreenPtr) \
 +    dixLookupPrivate(&(s)->devPrivates, &forceBlackScreenKey))
++
++#define ForceBlackDefaultVblankFps  60   /* default fake vblank rate (Hz) */
++#define ForceBlackMaxVblankFps     240   /* cap to avoid sub-ms intervals */
 +
 +/* Compute fake_interval from requested fps, with 240Hz cap. */
 +static uint32_t
@@ -225,6 +267,7 @@ index 0000000..9c490bd
 +static void forceBlackScreenOff(ScreenPtr pScreen);
 +static void forceBlackScreenOn(ScreenPtr pScreen);
 +static void forceBlackRecompute(ScreenPtr pScreen);
++static Bool ForceBlackRRCrtcSet(ScreenPtr, RRCrtcPtr, RRModePtr, int, int, Rotation, int, RROutputPtr *);
 +
 +static Bool
 +forceBlackIsUnblank(int mode)
@@ -232,31 +275,40 @@ index 0000000..9c490bd
 +    return mode == SCREEN_SAVER_OFF || mode == SCREEN_SAVER_FORCER;
 +}
 +
-+/* Wrapped SaveScreen: swallow relight while a claim is held. */
++/* Wrapped SaveScreen: keep the blackout while a claim is held. */
 +static Bool
 +ForceBlackSaveScreen(ScreenPtr pScreen, int mode)
 +{
 +    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
 +
-+    if (priv->active && forceBlackIsUnblank(mode))
-+        return TRUE;                    /* keep the screen off */
++    if (priv->active && priv->strategy) {
++        /* The CRTC must stay on (gamma) → swallow everything.
++         * The DPMS-off path only needs to swallow unblank. */
++        if (priv->strategy->swallow_all || forceBlackIsUnblank(mode))
++            return TRUE;
++    }
 +    return priv->SaveScreen(pScreen, mode);
 +}
 +
-+/* Wrapped DPMS: swallow DPMSModeOn while a claim is held. */
++/* Wrapped DPMS: keep the blackout while a claim is held. */
 +static void
 +ForceBlackDPMS(ScreenPtr pScreen, int level)
 +{
 +    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
 +
-+    if (priv->active && level == DPMSModeOn)
-+        return;                         /* keep the screen off */
++    if (priv->active && priv->strategy) {
++        if (priv->strategy->swallow_all)
++            return;
++        if (level == DPMSModeOn)
++            return;                     /* keep the screen off */
++    }
 +    if (priv->DPMS)
 +        priv->DPMS(pScreen, level);
 +    else
-+        priv->SaveScreen(pScreen, level == DPMSModeOn ?
-+                         SCREEN_SAVER_OFF : SCREEN_SAVER_ON);
++        ForceBlackSaveScreen(pScreen, level == DPMSModeOn ?
++                             SCREEN_SAVER_OFF : SCREEN_SAVER_ON);
 +}
++
 +
 +/* Present flip state is left untouched during DPMS transitions.  The
 + * compositor handles recovery naturally: DPMS off stops hardware vblank,
@@ -306,7 +358,354 @@ index 0000000..9c490bd
 +        present_fake_flush_all(pScreen);
 +}
 +
-+/* Sync priv->active / hardware with the claim list. */
++/* ------------------------------------------------------------------ */
++/* Output-ramp (gamma LUT) blackout                                    */
++/* ------------------------------------------------------------------ */
++
++static rrScrPrivPtr
++forceBlackRandRPriv(ScreenPtr pScreen)
++{
++    if (FB_RR_KEY == NULL)
++        return NULL;
++    return (rrScrPrivPtr) dixLookupPrivate(&pScreen->devPrivates, FB_RR_KEY);
++}
++
++/* Index of @crtc in the saved-ramp table, -1 when not blackened. */
++static int
++forceBlackCrtcIndex(ScreenPtr pScreen, RRCrtcPtr crtc)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++    rrScrPrivPtr pScrPriv = forceBlackRandRPriv(pScreen);
++    int i;
++
++    if (!priv->gammaSaved || !pScrPriv)
++        return -1;
++    for (i = 0; i < priv->gammaNumCrtcs && i < pScrPriv->numCrtcs; i++)
++        if (pScrPriv->crtcs[i] == crtc)
++            return i;
++    return -1;
++}
++
++/* True when every CRTC can be blackened through its output ramp. */
++static Bool
++forceBlackGammaUsable(ScreenPtr pScreen)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++    rrScrPrivPtr pScrPriv = forceBlackRandRPriv(pScreen);
++    int i, size;
++
++    if (!priv->rrCrtcSetGamma || !pScrPriv ||
++        pScrPriv->numCrtcs <= 0)
++        return FALSE;
++    size = pScrPriv->crtcs[0]->gammaSize;
++    if (size <= 0)
++        return FALSE;
++    for (i = 1; i < pScrPriv->numCrtcs; i++)
++        if (pScrPriv->crtcs[i]->gammaSize != size)
++            return FALSE;
++    return TRUE;
++}
++
++/* Hand @ramp to the RandR gamma hook without touching the client-visible
++ * crtc->gamma* values: the hook reads the ramp through those pointers. */
++static Bool
++forceBlackPushRamp(ScreenPtr pScreen, RRCrtcPtr crtc, const CARD16 *ramp)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++    CARD16 *red = crtc->gammaRed, *green = crtc->gammaGreen;
++    CARD16 *blue = crtc->gammaBlue;
++    int n = crtc->gammaSize;
++    Bool ok;
++
++    crtc->gammaRed = (CARD16 *) ramp;
++    crtc->gammaGreen = (CARD16 *) ramp + n;
++    crtc->gammaBlue = (CARD16 *) ramp + 2 * n;
++    ok = priv->rrCrtcSetGamma(pScreen, crtc);
++    crtc->gammaRed = red;
++    crtc->gammaGreen = green;
++    crtc->gammaBlue = blue;
++    return ok;
++}
++
++/* Re-push the all-zero ramp, e.g. after a modeset reloaded the LUT. */
++static void
++forceBlackRepushZeros(ScreenPtr pScreen)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++    rrScrPrivPtr pScrPriv = forceBlackRandRPriv(pScreen);
++    int i;
++
++    if (!priv->gammaZeros || !pScrPriv)
++        return;
++    for (i = 0; i < priv->gammaNumCrtcs && i < pScrPriv->numCrtcs; i++)
++        if (pScrPriv->crtcs[i]->gammaSize == priv->gammaSize)
++            forceBlackPushRamp(pScreen, pScrPriv->crtcs[i], priv->gammaZeros);
++}
++
++static void
++forceBlackRestoreGamma(ScreenPtr pScreen)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++    rrScrPrivPtr pScrPriv = forceBlackRandRPriv(pScreen);
++    int i;
++
++    if (priv->gammaSaved && pScrPriv && priv->rrCrtcSetGamma) {
++        for (i = 0; i < priv->gammaNumCrtcs && i < pScrPriv->numCrtcs; i++) {
++            RRCrtcPtr crtc = pScrPriv->crtcs[i];
++            CARD16 *saved = priv->gammaSaved + (size_t) i * 3 * priv->gammaSize;
++
++            if (crtc->gammaSize != priv->gammaSize)
++                continue;
++            /* a DDX gamma read-back may have clobbered the visible ramp */
++            memcpy(crtc->gammaRed, saved,
++                   priv->gammaSize * sizeof(CARD16));
++            memcpy(crtc->gammaGreen, saved + priv->gammaSize,
++                   priv->gammaSize * sizeof(CARD16));
++            memcpy(crtc->gammaBlue, saved + 2 * priv->gammaSize,
++                   priv->gammaSize * sizeof(CARD16));
++            if (!forceBlackPushRamp(pScreen, crtc, saved))
++                ErrorF("FORCE-BLACK: failed to restore gamma ramp on CRTC %d\n", i);
++        }
++    }
++    free(priv->gammaSaved);
++    priv->gammaSaved = NULL;
++    free(priv->gammaZeros);
++    priv->gammaZeros = NULL;
++    priv->gammaNumCrtcs = 0;
++}
++
++/* Save every CRTC's ramp and push all-zero (== pure black output). */
++static Bool
++forceBlackApplyGamma(ScreenPtr pScreen)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++    rrScrPrivPtr pScrPriv;
++    int i, n;
++
++    if (!forceBlackGammaUsable(pScreen))
++        return FALSE;
++    pScrPriv = forceBlackRandRPriv(pScreen);
++    n = pScrPriv->crtcs[0]->gammaSize;
++
++    priv->gammaNumCrtcs = pScrPriv->numCrtcs;
++    priv->gammaSize = n;
++    priv->gammaSaved = xallocarray((size_t) priv->gammaNumCrtcs * 3 * n,
++                                   sizeof(CARD16));
++    priv->gammaZeros = calloc(3 * n, sizeof(CARD16));
++    if (!priv->gammaSaved || !priv->gammaZeros) {
++        free(priv->gammaSaved);
++        priv->gammaSaved = NULL;
++        free(priv->gammaZeros);
++        priv->gammaZeros = NULL;
++        priv->gammaNumCrtcs = 0;
++        return FALSE;
++    }
++
++    for (i = 0; i < priv->gammaNumCrtcs; i++) {
++        RRCrtcPtr crtc = pScrPriv->crtcs[i];
++        CARD16 *saved = priv->gammaSaved + (size_t) i * 3 * n;
++
++        memcpy(saved, crtc->gammaRed, n * sizeof(CARD16));
++        memcpy(saved + n, crtc->gammaGreen, n * sizeof(CARD16));
++        memcpy(saved + 2 * n, crtc->gammaBlue, n * sizeof(CARD16));
++        if (!forceBlackPushRamp(pScreen, crtc, priv->gammaZeros)) {
++            /* partial blackout: undo it and let the caller use DPMS-off */
++            priv->gammaNumCrtcs = i + 1;
++            forceBlackRestoreGamma(pScreen);
++            return FALSE;
++        }
++    }
++    return TRUE;
++}
++
++/* A client (NightColor, xrandr --brightness) changed a ramp: remember it and
++ * keep the hardware black instead of forwarding the real values. */
++static Bool
++ForceBlackRRCrtcSetGamma(ScreenPtr pScreen, RRCrtcPtr crtc)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++    CARD16 *saved;
++    int idx = priv->gammaZeros ? forceBlackCrtcIndex(pScreen, crtc) : -1;
++
++    if (idx < 0 || crtc->gammaSize != priv->gammaSize)
++        return priv->rrCrtcSetGamma(pScreen, crtc);
++
++    /* RRCrtcGammaSet() already stored the client's value in crtc->gamma* */
++    saved = priv->gammaSaved + (size_t) idx * 3 * priv->gammaSize;
++    memcpy(saved, crtc->gammaRed, priv->gammaSize * sizeof(CARD16));
++    memcpy(saved + priv->gammaSize, crtc->gammaGreen,
++           priv->gammaSize * sizeof(CARD16));
++    memcpy(saved + 2 * priv->gammaSize, crtc->gammaBlue,
++           priv->gammaSize * sizeof(CARD16));
++    forceBlackPushRamp(pScreen, crtc, priv->gammaZeros);
++    return TRUE;
++}
++
++/* The hardware cursor is a separate plane, unaffected by the ramp: swap in a
++ * one-pixel transparent cursor for the duration of the blackout. */
++static void
++forceBlackBlankCursor(ScreenPtr pScreen)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++
++    if (!priv->DisplayCursor || !inputInfo.pointer)
++        return;
++    if (!priv->blankCursor) {
++        CursorMetricRec cm = { 1, 1, 0, 0 };
++        /* AllocARGBCursor takes ownership of these (it frees them with the
++         * cursor), so they cannot live on the stack.  The mask must not be
++         * empty: DIX would then treat the cursor as "not shown" and leave the
++         * previous image loaded in hardware. */
++        unsigned char *src = xallocarray(1, sizeof(unsigned char));
++        unsigned char *mask = xallocarray(1, sizeof(unsigned char));
++        CARD32 *argb = xallocarray(1, sizeof(CARD32));
++
++        if (!src || !mask || !argb) {
++            free(src);
++            free(mask);
++            free(argb);
++            return;                     /* out of memory */
++        }
++        *src = 0x00;
++        *mask = 0xff;
++        *argb = 0;
++        if (AllocARGBCursor(src, mask, argb, &cm, 0, 0, 0, 0, 0, 0,
++                            &priv->blankCursor, serverClient, 0) != Success)
++            priv->blankCursor = NULL;
++    }
++    if (priv->blankCursor)
++        priv->DisplayCursor(inputInfo.pointer, pScreen, priv->blankCursor);
++}
++
++static void
++forceBlackUnblankCursor(ScreenPtr pScreen)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++    CursorPtr pCurs;
++
++    /* DIX keeps the client-visible cursor; our wrapper never replaced it */
++    if (!priv->DisplayCursor || !inputInfo.pointer)
++        return;
++    pCurs = GetSpriteCursor(inputInfo.pointer);
++    if (pCurs && pCurs != priv->blankCursor)
++        priv->DisplayCursor(inputInfo.pointer, pScreen, pCurs);
++}
++
++static Bool
++ForceBlackDisplayCursor(DeviceIntPtr pDev, ScreenPtr pScreen, CursorPtr pCurs)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++
++    if (priv->strategy && priv->strategy->redirect_cursor && priv->blankCursor)
++        return priv->DisplayCursor(pDev, pScreen, priv->blankCursor);
++    return priv->DisplayCursor(pDev, pScreen, pCurs);
++}
++
++/* ─── Gamma LUT strategy ─────────────────────────────────────────── */
++
++/* Detect: usable gamma ramp on all CRTCs.
++ * DDX RandR hooks may be registered after ForceBlackExtensionInit,
++ * so hook capture is deferred to first activation. */
++static Bool
++forceBlackGammaDetect(ScreenPtr pScreen)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++
++    /* Re-fetch the RandR hooks if they were NULL at init time. */
++    if (!priv->rrCrtcSetGamma && FB_RR_KEY != NULL) {
++        rrScrPrivPtr pScrPriv = (rrScrPrivPtr)
++            dixLookupPrivate(&pScreen->devPrivates, FB_RR_KEY);
++
++        if (pScrPriv && pScrPriv->rrCrtcSetGamma) {
++            priv->rrCrtcSetGamma = pScrPriv->rrCrtcSetGamma;
++            pScrPriv->rrCrtcSetGamma = ForceBlackRRCrtcSetGamma;
++        }
++        if (pScrPriv && pScrPriv->rrCrtcSet && !priv->rrCrtcSet) {
++            priv->rrCrtcSet = pScrPriv->rrCrtcSet;
++            pScrPriv->rrCrtcSet = ForceBlackRRCrtcSet;
++        }
++    }
++    return forceBlackGammaUsable(pScreen);
++}
++
++static Bool
++forceBlackGammaApply(ScreenPtr pScreen)
++{
++    if (!forceBlackApplyGamma(pScreen))
++        return FALSE;
++    forceBlackBlankCursor(pScreen);
++    return TRUE;
++}
++
++static void
++forceBlackGammaRelease(ScreenPtr pScreen)
++{
++    forceBlackRestoreGamma(pScreen);
++    forceBlackUnblankCursor(pScreen);
++}
++
++static const ForceBlackStrategyOps forceBlackGammaStrategy = {
++    .name            = "gamma-lut",
++    .detect          = forceBlackGammaDetect,
++    .apply           = forceBlackGammaApply,
++    .release         = forceBlackGammaRelease,
++    .reapply         = forceBlackRepushZeros,
++    .swallow_all     = TRUE,   /* CRTC must stay on */
++    .redirect_vblank = FALSE,  /* hardware vblank keeps running */
++    .redirect_cursor = TRUE,   /* cursor plane not affected by ramp */
++};
++
++/* ─── DPMS-off strategy (fallback) ────────────────────────────────── */
++
++static Bool
++forceBlackDpmsDetect(ScreenPtr pScreen)
++{
++    return TRUE;                 /* always usable as fallback */
++}
++
++static Bool
++forceBlackDpmsApply(ScreenPtr pScreen)
++{
++    /* Override present fake vblank interval while active.
++     * present_fake_screen_init sets 1Hz for hardware-vblank screens, which
++     * would make compositors stall at ~1fps.  fake_interval is NOT restored
++     * after release (compositors use hardware vblank; the 60Hz value only
++     * affects rare off-screen fake vblank requests). */
++    forceBlackApplyFps(pScreen);
++    forceBlackScreenOff(pScreen);
++    return TRUE;
++}
++
++static void
++forceBlackDpmsRelease(ScreenPtr pScreen)
++{
++    forceBlackScreenOn(pScreen);
++}
++
++static const ForceBlackStrategyOps forceBlackDpmsStrategy = {
++    .name            = "dpms-off",
++    .detect          = forceBlackDpmsDetect,
++    .apply           = forceBlackDpmsApply,
++    .release         = forceBlackDpmsRelease,
++    .reapply         = forceBlackScreenOff,
++    .swallow_all     = FALSE,  /* only swallow unblank */
++    .redirect_vblank = TRUE,   /* hardware vblank stops → use fake timer */
++    .redirect_cursor = FALSE,
++};
++
++/* Strategy table — indexed by ForceBlackMethod* value.  Add new strategies
++ * here and append a corresponding method constant in forceblackproto.h. */
++static const ForceBlackStrategyOps *const forceBlackStrategies[] = {
++    &forceBlackDpmsStrategy,     /* ForceBlackMethodDpms  (0) */
++    &forceBlackGammaStrategy,    /* ForceBlackMethodGamma (1) */
++};
++
++/* Sync priv->active / hardware with the claim list.
++ *
++ * The head client (priv->clients) determines the active strategy: its method
++ * is used for detect/apply.  When a non-head client's method differs, that
++ * preference takes effect only after the head client disconnects and a
++ * recompute promotes the next client to head. */
 +static void
 +forceBlackRecompute(ScreenPtr pScreen)
 +{
@@ -317,21 +716,27 @@ index 0000000..9c490bd
 +        return;
 +    priv->active = want;
 +
-+    /* Override present fake vblank interval while active.
-+     * present_fake_screen_init sets 1Hz for hardware-vblank screens, which
-+     * would make compositors stall at ~1fps.  fake_interval is NOT restored
-+     * after release (compositors use hardware vblank; the 60Hz value only
-+     * affects rare off-screen fake vblank requests). */
-+    if (want)
-+        forceBlackApplyFps(pScreen);
-+
-+    if (want)
-+        forceBlackScreenOff(pScreen);
-+    else
-+        forceBlackScreenOn(pScreen);
++    if (want) {
++        BYTE method = priv->clients->method;
++        if (method < ARRAY_SIZE(forceBlackStrategies) &&
++            forceBlackStrategies[method]->detect(pScreen) &&
++            forceBlackStrategies[method]->apply(pScreen)) {
++            priv->strategy = forceBlackStrategies[method];
++            return;
++        }
++        /* detect() or apply() failed: screen is not blacked out.
++         * Roll back active so a future recompute retries. */
++        priv->active = FALSE;
++        ErrorF("FORCE-BLACK: strategy detect/apply failed for method %d\n", method);
++    } else {
++        if (priv->strategy) {
++            priv->strategy->release(pScreen);
++            priv->strategy = NULL;
++        }
++    }
 +}
 +
-+/* Wrapped RandR rrCrtcSet: after a modeset, re-apply DPMS-off if active.
++/* Wrapped RandR rrCrtcSet: after a modeset, re-apply the blackout if active.
 + * RandR modeset (drmmode_set_mode_major) unconditionally calls
 + * crtc->funcs->dpms(DPMSModeOn) and output->funcs->dpms(DPMSModeOn),
 + * bypassing the screen-level DPMS hook.  We re-black after a successful
@@ -346,8 +751,8 @@ index 0000000..9c490bd
 +
 +    ret = priv->rrCrtcSet(pScreen, crtc, mode, x, y, rotation,
 +                          numOutputs, outputs);
-+    if (ret && priv->active)
-+        forceBlackScreenOff(pScreen);
++    if (ret && priv->active && priv->strategy)
++        priv->strategy->reapply(pScreen);
 +    return ret;
 +}
 +
@@ -360,7 +765,7 @@ index 0000000..9c490bd
 +{
 +    ForceBlackScreenPtr priv = GetFBPriv(screen);
 +
-+    if (priv->active)
++    if (priv->active && priv->strategy && priv->strategy->redirect_vblank)
 +        return present_fake_queue_vblank(screen, event_id, msc);
 +    return priv->present_queue_vblank(screen, window, crtc, event_id, msc);
 +}
@@ -371,7 +776,7 @@ index 0000000..9c490bd
 +{
 +    ForceBlackScreenPtr priv = GetFBPriv(screen);
 +
-+    if (priv->active) {
++    if (priv->active && priv->strategy && priv->strategy->redirect_vblank) {
 +        present_fake_abort_vblank(screen, event_id, msc);
 +        return;
 +    }
@@ -398,16 +803,60 @@ index 0000000..9c490bd
 +    return TRUE;
 +}
 +
-+/* Add a claim for (screen, client); idempotent per client. */
++/* Add a claim for (screen, client).  If the client already holds a claim,
++ * switch to the new method.  Only the head client's method drives the active
++ * strategy (see forceBlackRecompute); a non-head client's method change is
++ * stored silently and takes effect when it becomes head.
++ * Returns BadMatch if the requested method is not available or apply() fails. */
 +static int
-+forceBlackAddClient(ScreenPtr pScreen, ClientPtr client)
++forceBlackAddClient(ScreenPtr pScreen, ClientPtr client, BYTE method)
 +{
 +    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
 +    ForceBlackClientPtr entry;
 +
-+    for (entry = priv->clients; entry; entry = entry->next)
-+        if (entry->client == client)
-+            return Success;             /* already holding a claim */
++    for (entry = priv->clients; entry; entry = entry->next) {
++        if (entry->client != client)
++            continue;
++        if (entry->method == method)
++            return Success;         /* same method, nothing to do */
++        /* Method change: validate the new method before switching. */
++        if (method >= ARRAY_SIZE(forceBlackStrategies) ||
++            !forceBlackStrategies[method]->detect(pScreen))
++            return BadMatch;
++        /* Only the head client's method drives the active strategy.
++         * For a non-head client, just record the new method; it takes
++         * effect when the client becomes head (after head disconnects). */
++        if (entry == priv->clients) {
++            /* Head client: release old strategy and re-apply with new method. */
++            BYTE old_method = entry->method;
++            if (priv->strategy) {
++                priv->strategy->release(pScreen);
++                priv->strategy = NULL;
++            }
++            entry->method = method;
++            priv->active = FALSE;       /* force recompute to re-apply */
++            forceBlackRecompute(pScreen);
++            if (!priv->active) {
++                /* New method apply() failed: restore old method and
++                 * re-apply the old strategy so the screen stays blacked.
++                 * Restoring old_method also ensures a retry with the
++                 * failed method re-enters the switch path instead of
++                 * hitting the same-method early return at line 727. */
++                entry->method = old_method;
++                forceBlackRecompute(pScreen);
++                return BadMatch;
++            }
++        } else {
++            /* Non-head client: record method, no screen state change. */
++            entry->method = method;
++        }
++        return Success;
++    }
++
++    /* Validate that the requested method is usable on this screen. */
++    if (method >= ARRAY_SIZE(forceBlackStrategies) ||
++        !forceBlackStrategies[method]->detect(pScreen))
++        return BadMatch;
 +
 +    entry = malloc(sizeof(ForceBlackClientRec));
 +    if (!entry)
@@ -415,6 +864,7 @@ index 0000000..9c490bd
 +
 +    entry->screen = pScreen;
 +    entry->client = client;
++    entry->method = method;
 +    entry->resource = FakeClientID(client->index);
 +
 +    /* Add to list BEFORE AddResource: if the client disconnects between
@@ -431,6 +881,12 @@ index 0000000..9c490bd
 +    }
 +
 +    forceBlackRecompute(pScreen);
++    if (!priv->active) {
++        /* apply() failed: undo insertion and return error so the
++         * client knows the screen was not blacked out. */
++        FreeResource(entry->resource, RT_NONE);
++        return BadMatch;
++    }
 +    return Success;
 +}
 +
@@ -486,6 +942,12 @@ index 0000000..9c490bd
 +
 +    REQUEST_SIZE_MATCH(xForceBlackSetReq);
 +
++    /* Validate method. */
++    if (stuff->method > ForceBlackMethodGamma) {
++        client->errorValue = stuff->method;
++        return BadValue;
++    }
++
 +    /* Store requested vblank fps per-screen before activating. */
 +    if (stuff->screen == ForceBlackAllScreens) {
 +        for (i = 0; i < screenInfo.numScreens; i++)
@@ -503,14 +965,15 @@ index 0000000..9c490bd
 +     * must off+on to change fps. */
 +
 +    const char *cmd = GetClientCmdName(client);
-+    AuditF("forceblack: Set screen=0x%x active=%d by pid=%d (%s)\n",
-+           stuff->screen, active, (int) GetClientPid(client),
++    AuditF("forceblack: Set screen=0x%x active=%d method=%d by pid=%d (%s)\n",
++           stuff->screen, active, stuff->method, (int) GetClientPid(client),
 +           cmd ? cmd : "unknown");
 +
 +    if (stuff->screen == ForceBlackAllScreens) {
 +        for (i = 0; i < screenInfo.numScreens; i++) {
 +            if (active)
-+                rc = forceBlackAddClient(screenInfo.screens[i], client);
++                rc = forceBlackAddClient(screenInfo.screens[i], client,
++                                         stuff->method);
 +            else
 +                forceBlackDropClient(screenInfo.screens[i], client);
 +            if (rc != Success) {
@@ -530,7 +993,8 @@ index 0000000..9c490bd
 +            return BadValue;
 +        }
 +        if (active)
-+            rc = forceBlackAddClient(screenInfo.screens[stuff->screen], client);
++            rc = forceBlackAddClient(screenInfo.screens[stuff->screen], client,
++                                     stuff->method);
 +        else
 +            forceBlackDropClient(screenInfo.screens[stuff->screen], client);
 +        if (rc != Success)
@@ -588,6 +1052,44 @@ index 0000000..9c490bd
 +    }
 +}
 +
++/* Restore every wrapped hook and drop the blackout state.  Without this a
++ * server reset (SIGHUP) would make the next ForceBlackExtensionInit save the
++ * still-wrapped pointers and wrap again. */
++static void
++forceBlackUnwrapScreen(ScreenPtr pScreen)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++    rrScrPrivPtr pScrPriv = forceBlackRandRPriv(pScreen);
++
++    pScreen->SaveScreen = priv->SaveScreen;
++    pScreen->DPMS = priv->DPMS;
++    if (priv->DisplayCursor)
++        pScreen->DisplayCursor = priv->DisplayCursor;
++    if (pScrPriv) {
++        if (priv->rrCrtcSet)
++            pScrPriv->rrCrtcSet = priv->rrCrtcSet;
++        if (priv->rrCrtcSetGamma)
++            pScrPriv->rrCrtcSetGamma = priv->rrCrtcSetGamma;
++    }
++    if (FB_PRESENT_KEY != NULL && priv->present_queue_vblank) {
++        present_screen_priv_ptr psp = (present_screen_priv_ptr)
++            dixLookupPrivate(&pScreen->devPrivates, FB_PRESENT_KEY);
++        if (psp) {
++            psp->queue_vblank = priv->present_queue_vblank;
++            psp->abort_vblank = priv->present_abort_vblank;
++        }
++    }
++    if (priv->strategy) {
++        priv->active = FALSE;
++        priv->strategy->release(pScreen);
++        priv->strategy = NULL;
++    }
++    if (priv->blankCursor) {
++        FreeCursor(priv->blankCursor, None);
++        priv->blankCursor = NULL;
++    }
++}
++
 +static void
 +ForceBlackCloseDownExtension(ExtensionEntry *e)
 +{
@@ -603,32 +1105,8 @@ index 0000000..9c490bd
 +            next = entry->next;
 +            FreeResource(entry->resource, RT_NONE);
 +        }
-+        /* Defensive: ensure relight even if list logic raced. */
-+        if (priv->active) {
-+            priv->active = FALSE;
-+            forceBlackScreenOn(pScreen);
-+        }
-+
-+        /* Unwrap all hooks to prevent infinite recursion on server reset
-+         * (SIGHUP).  Without this, the next ForceBlackExtensionInit would
-+         * save the still-wrapped pointers and wrap again. */
-+        pScreen->SaveScreen = priv->SaveScreen;
-+        pScreen->DPMS = priv->DPMS;
-+        if (FB_RR_KEY != NULL && priv->rrCrtcSet) {
-+            rrScrPrivPtr pScrPriv = (rrScrPrivPtr)
-+                dixLookupPrivate(&pScreen->devPrivates, FB_RR_KEY);
-+            if (pScrPriv)
-+                pScrPriv->rrCrtcSet = priv->rrCrtcSet;
-+        }
-+        if (FB_PRESENT_KEY != NULL && priv->present_queue_vblank) {
-+            present_screen_priv_ptr psp =
-+                (present_screen_priv_ptr)
-+                dixLookupPrivate(&pScreen->devPrivates, FB_PRESENT_KEY);
-+            if (psp) {
-+                psp->queue_vblank = priv->present_queue_vblank;
-+                psp->abort_vblank = priv->present_abort_vblank;
-+            }
-+        }
++        /* Unwrap last, which also relights if the list logic raced. */
++        forceBlackUnwrapScreen(pScreen);
 +    }
 +}
 +
@@ -655,21 +1133,39 @@ index 0000000..9c490bd
 +
 +        priv->clients = NULL;
 +        priv->active = FALSE;
++        priv->strategy = NULL;
++        priv->gammaSaved = NULL;
++        priv->gammaZeros = NULL;
++        priv->gammaNumCrtcs = 0;
++        priv->gammaSize = 0;
++        priv->blankCursor = NULL;
 +        priv->SaveScreen = pScreen->SaveScreen;
 +        pScreen->SaveScreen = ForceBlackSaveScreen;
 +        priv->DPMS = pScreen->DPMS;
 +        pScreen->DPMS = ForceBlackDPMS;
++        priv->DisplayCursor = pScreen->DisplayCursor;
++        /* Always wrap: ForceBlackDisplayCursor passes through unless a
++         * strategy with redirect_cursor is active, so wrapping is safe. */
++        if (priv->DisplayCursor)
++            pScreen->DisplayCursor = ForceBlackDisplayCursor;
 +
-+        /* Wrap RandR rrCrtcSet to catch modeset-induced relight.
++        /* Wrap RandR rrCrtcSet to catch modeset-induced relight, and
++         * rrCrtcSetGamma so client ramp changes cannot un-black the gamma
++         * path.
 +         * Use FB_RR_KEY (weak ref) instead of rrScrPriv macro to avoid a
 +         * hard link dependency on librandr. */
 +        priv->rrCrtcSet = NULL;
++        priv->rrCrtcSetGamma = NULL;
 +        if (FB_RR_KEY != NULL) {
 +            rrScrPrivPtr pScrPriv = (rrScrPrivPtr)
 +                dixLookupPrivate(&pScreen->devPrivates, FB_RR_KEY);
 +            if (pScrPriv && pScrPriv->rrCrtcSet) {
 +                priv->rrCrtcSet = pScrPriv->rrCrtcSet;
 +                pScrPriv->rrCrtcSet = ForceBlackRRCrtcSet;
++            }
++            if (pScrPriv && pScrPriv->rrCrtcSetGamma) {
++                priv->rrCrtcSetGamma = pScrPriv->rrCrtcSetGamma;
++                pScrPriv->rrCrtcSetGamma = ForceBlackRRCrtcSetGamma;
 +            }
 +        }
 +
@@ -695,28 +1191,8 @@ index 0000000..9c490bd
 +                            ForceBlackCloseDownExtension, StandardMinorOpcode);
 +    if (!extEntry) {
 +        /* Unwrap on failure so we don't leave dangling wrappers. */
-+        for (i = 0; i < screenInfo.numScreens; i++) {
-+            ScreenPtr pScreen = screenInfo.screens[i];
-+            ForceBlackScreenPtr priv = GetFBPriv(pScreen);
-+            pScreen->SaveScreen = priv->SaveScreen;
-+            pScreen->DPMS = priv->DPMS;
-+            if (FB_RR_KEY != NULL && priv->rrCrtcSet) {
-+                rrScrPrivPtr pScrPriv = (rrScrPrivPtr)
-+                    dixLookupPrivate(&pScreen->devPrivates, FB_RR_KEY);
-+                if (pScrPriv)
-+                    pScrPriv->rrCrtcSet = priv->rrCrtcSet;
-+            }
-+            if (FB_PRESENT_KEY != NULL && priv->present_queue_vblank) {
-+                present_screen_priv_ptr psp =
-+                    (present_screen_priv_ptr)
-+                    dixLookupPrivate(&pScreen->devPrivates,
-+                                     FB_PRESENT_KEY);
-+                if (psp) {
-+                    psp->queue_vblank = priv->present_queue_vblank;
-+                    psp->abort_vblank = priv->present_abort_vblank;
-+                }
-+            }
-+        }
++        for (i = 0; i < screenInfo.numScreens; i++)
++            forceBlackUnwrapScreen(screenInfo.screens[i]);
 +    }
 +}
 diff --git a/Xext/meson.build b/Xext/meson.build
@@ -734,10 +1210,10 @@ index 0600fe9..9925fe7 100644
      hdrs_xext += ['shmint.h']
 diff --git a/include/X11/extensions/forceblackproto.h b/include/X11/extensions/forceblackproto.h
 new file mode 100644
-index 0000000..8312324
+index 0000000..a65f1e4
 --- /dev/null
 +++ b/include/X11/extensions/forceblackproto.h
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,65 @@
 +// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 +//
 +// SPDX-License-Identifier: MIT
@@ -755,7 +1231,7 @@ index 0000000..8312324
 +
 +#define FORCEBLACK_NAME "FORCE-BLACK"
 +#define FORCEBLACK_MAJOR_VERSION 1
-+#define FORCEBLACK_MINOR_VERSION 0
++#define FORCEBLACK_MINOR_VERSION 1
 +
 +/* Request opcodes (minor) */
 +#define X_ForceBlackQueryVersion      0
@@ -765,10 +1241,9 @@ index 0000000..8312324
 +/* Special screen value meaning "all screens" */
 +#define ForceBlackAllScreens  0xffffffffu
 +
-+/* Default fake vblank rate (Hz) when client passes 0 */
-+#define ForceBlackDefaultVblankFps  60
-+/* Server-side cap on vblank_fps to prevent extreme msc values */
-+#define ForceBlackMaxVblankFps      240
++/* Blackout method requested by client */
++#define ForceBlackMethodDpms     0   /* DPMS-off: turn CRTC off */
++#define ForceBlackMethodGamma    1   /* gamma LUT: zero the gamma ramp */
 +
 +typedef struct {
 +    CARD8   reqType;            /* assigned major opcode */
@@ -798,10 +1273,8 @@ index 0000000..8312324
 +    CARD16  length B16;
 +    CARD32  screen B32;         /* screen index, or ForceBlackAllScreens */
 +    BOOL    active;             /* TRUE = force black, FALSE = release */
-+    BYTE    pad0;
-+    CARD16  vblank_fps B16;    /* fake vblank rate in Hz, 0 = default 60,
-+                                * capped at ForceBlackMaxVblankFps (240)
-+                                * server-side */
++    BYTE    method;             /* ForceBlackMethodDpms / ForceBlackMethodGamma */
++    CARD16  vblank_fps B16;    /* fake vblank rate in Hz, 0 = default 60 */
 +} xForceBlackSetReq;
 +#define sz_xForceBlackSetReq 12
 +
