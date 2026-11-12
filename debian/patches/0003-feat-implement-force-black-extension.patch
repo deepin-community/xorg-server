@@ -88,10 +88,10 @@ index f15a15a..bca8361 100644
  libXext_la_SOURCES =		$(BUILTIN_SRCS)
 diff --git a/Xext/forceblack.c b/Xext/forceblack.c
 new file mode 100644
-index 0000000..4a1ad4b
+index 0000000..9c4979a
 --- /dev/null
 +++ b/Xext/forceblack.c
-@@ -0,0 +1,1227 @@
+@@ -0,0 +1,1395 @@
 +// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 +//
 +// SPDX-License-Identifier: MIT
@@ -156,7 +156,13 @@ index 0000000..4a1ad4b
 +#include "cursorstr.h"
 +#include "cursor.h"
 +#include "inputstr.h"
++#include "eventstr.h"
 +#include "dixevents.h"
++#include "forceblack.h"
++#ifdef XACE
++#include "xace.h"
++#include "xacestr.h"
++#endif
 +
 +/* Weak reference: avoids creating a link-time dependency from libXext to
 + * librandr.  If randr is present, the symbol resolves at link time; if not
@@ -228,6 +234,162 @@ index 0000000..4a1ad4b
 +
 +#define ForceBlackDefaultVblankFps  60   /* default fake vblank rate (Hz) */
 +#define ForceBlackMaxVblankFps     240   /* cap to avoid sub-ms intervals */
++
++/* ------------------------------------------------------------------ */
++/* Input routing                                                       */
++/* ------------------------------------------------------------------ */
++
++/* While a claim is held, physical (non-XTEST) input is delivered only to the
++ * clients holding a claim: the local keyboard and pointer cannot drive the
++ * session behind the black screen.  XTEST-synthesised input is not touched,
++ * so remote control and test suites keep working normally.
++ *
++ * DIX has no way to tell a physical event from an XTEST one at the point where
++ * it picks the recipients, so the answer is computed once per input event in
++ * ForceBlackBeginInputEvent() and consulted from the per-client delivery
++ * filter (see ForceBlackBlocksClient).  Input state that never goes through
++ * delivery -- XQueryKeymap() and the KeymapNotify of enter/focus -- is denied
++ * through XACE (see ForceBlackDeviceAccess), and RECORD skips recording
++ * clients that hold no claim. */
++static Bool forceBlackRestrictInput;
++
++/* FALSE when the extension was turned off: the screen private is not
++ * registered then, and every claim list below is empty anyway. */
++static Bool
++forceBlackEnabled(void)
++{
++    return !noForceBlackExtension && forceBlackScreenKey.initialized;
++}
++
++static Bool
++forceBlackHasClaims(void)
++{
++    int i;
++
++    for (i = 0; i < screenInfo.numScreens; i++) {
++        ForceBlackScreenPtr priv = GetFBPriv(screenInfo.screens[i]);
++
++        if (priv && priv->clients)
++            return TRUE;
++    }
++    return FALSE;
++}
++
++/* TRUE if sourceid is the XTEST virtual device belonging to dev. */
++static Bool
++forceBlackIsXTestSource(DeviceIntPtr dev, int sourceid)
++{
++    DeviceIntPtr xtest;
++
++    if (IsXTestDevice(dev, NULL))
++        return TRUE;
++    xtest = GetXTestDevice(dev);
++    return xtest && xtest->id == sourceid;
++}
++
++/* TRUE if client holds a claim on any screen. */
++static Bool
++forceBlackIsClaimant(ClientPtr client)
++{
++    int i;
++
++    for (i = 0; i < screenInfo.numScreens; i++) {
++        ForceBlackScreenPtr priv = GetFBPriv(screenInfo.screens[i]);
++        ForceBlackClientPtr entry;
++
++        if (!priv)
++            continue;
++        for (entry = priv->clients; entry; entry = entry->next)
++            if (entry->client == client)
++                return TRUE;
++    }
++    return FALSE;
++}
++
++/* TRUE if a claim is held and client holds none, i.e. the client gets no
++ * physical input.  Unlike ForceBlackBlocksClient() this ignores the per-event
++ * decision, for request-time checks (keymap reads, RECORD). */
++Bool
++ForceBlackDeniesClient(ClientPtr client)
++{
++    if (!forceBlackEnabled() || !forceBlackHasClaims())
++        return FALSE;
++    return !forceBlackIsClaimant(client);
++}
++
++/* Start delivery of one input event; returns the previous restriction state
++ * so a nested event (XKB actions re-enter the input path) can restore it. */
++Bool
++ForceBlackBeginInputEvent(DeviceIntPtr dev, InternalEvent *event)
++{
++    Bool saved = forceBlackRestrictInput;
++    int sourceid;
++
++    forceBlackRestrictInput = FALSE;
++    if (!forceBlackEnabled())
++        return saved;
++    switch (event->any.type) {
++    case ET_KeyPress:
++    case ET_KeyRelease:
++    case ET_ButtonPress:
++    case ET_ButtonRelease:
++    case ET_Motion:
++    case ET_TouchBegin:
++    case ET_TouchUpdate:
++    case ET_TouchEnd:
++        sourceid = event->device_event.sourceid;
++        break;
++    case ET_RawKeyPress:
++    case ET_RawKeyRelease:
++    case ET_RawButtonPress:
++    case ET_RawButtonRelease:
++    case ET_RawMotion:
++    case ET_RawTouchBegin:
++    case ET_RawTouchUpdate:
++    case ET_RawTouchEnd:
++        sourceid = event->raw_event.sourceid;
++        break;
++    default:
++        return saved;
++    }
++    if (!forceBlackIsXTestSource(dev, sourceid))
++        forceBlackRestrictInput = forceBlackHasClaims();
++    return saved;
++}
++
++void
++ForceBlackEndInputEvent(Bool saved)
++{
++    forceBlackRestrictInput = saved;
++}
++
++/* DIX delivery filter: TRUE if this client must be skipped for the event
++ * currently being delivered. */
++Bool
++ForceBlackBlocksClient(ClientPtr client)
++{
++    return forceBlackRestrictInput && ForceBlackDeniesClient(client);
++}
++
++#ifdef XACE
++/* DIX asks XACE before copying the keymap out (XQueryKeymap and the
++ * KeymapNotify sent on enter/focus) and lies with an empty map when the read
++ * is denied, so refusing the read here closes that polling leak without
++ * touching DIX.  Only keyboard reads are refused; other device accesses are
++ * left to the other security modules. */
++static void
++ForceBlackDeviceAccess(CallbackListPtr *pcbl, void *unused, void *calldata)
++{
++    XaceDeviceAccessRec *rec = calldata;
++
++    if (rec->status != Success || rec->access_mode != DixReadAccess)
++        return;
++    if (!rec->dev || !rec->dev->key)
++        return;
++    if (ForceBlackDeniesClient(rec->client))
++        rec->status = BadAccess;
++}
++#endif
 +
 +/* Compute fake_interval from requested fps, with 240Hz cap. */
 +static uint32_t
@@ -1260,6 +1422,12 @@ index 0000000..4a1ad4b
 +    if (!forceBlackType)
 +        return;
 +
++#ifdef XACE
++    /* Best effort: without the callback the keymap leak stays open, which is
++     * no reason to leave the extension unregistered. */
++    (void) XaceRegisterCallback(XACE_DEVICE_ACCESS, ForceBlackDeviceAccess, NULL);
++#endif
++
 +    for (i = 0; i < screenInfo.numScreens; i++) {
 +        ScreenPtr pScreen = screenInfo.screens[i];
 +        ForceBlackScreenPtr priv = GetFBPriv(pScreen);
@@ -1332,6 +1500,94 @@ index 0600fe9..9925fe7 100644
  if build_mitshm
      srcs_xext += 'shm.c'
      hdrs_xext += ['shmint.h']
+diff --git a/Xi/exevents.c b/Xi/exevents.c
+index 1d87680..d661a2b 100644
+--- a/Xi/exevents.c
++++ b/Xi/exevents.c
+@@ -104,6 +104,7 @@ SOFTWARE.
+ #include "xiquerydevice.h"      /* For List*Info */
+ #include "eventconvert.h"
+ #include "eventstr.h"
++#include "forceblack.h"
+ #include "inpututils.h"
+ #include "mi.h"
+ 
+@@ -1992,6 +1993,8 @@ ProcessDeviceEvent(InternalEvent *ev, DeviceIntPtr device)
+ void
+ ProcessOtherEvent(InternalEvent *ev, DeviceIntPtr device)
+ {
++    Bool fb_restrict_saved = ForceBlackBeginInputEvent(device, ev);
++
+     verify_internal_event(ev);
+ 
+     switch (ev->any.type) {
+@@ -2031,6 +2034,8 @@ ProcessOtherEvent(InternalEvent *ev, DeviceIntPtr device)
+         ProcessDeviceEvent(ev, device);
+         break;
+     }
++
++    ForceBlackEndInputEvent(fb_restrict_saved);
+ }
+ 
+ static int
+diff --git a/dix/events.c b/dix/events.c
+index 86f5357..2de9f14 100644
+--- a/dix/events.c
++++ b/dix/events.c
+@@ -144,6 +144,7 @@ Equipment Corporation.
+ #include "geint.h"
+ 
+ #include "eventstr.h"
++#include "forceblack.h"
+ #include "enterleave.h"
+ #include "eventconvert.h"
+ #include "mi.h"
+@@ -2178,7 +2179,10 @@ DeliverToWindowOwner(DeviceIntPtr dev, WindowPtr win,
+     if (IsInterferingGrab(wClient(win), dev, events))
+         return EVENT_SKIP;
+ 
+-    if (!XaceHook(XACE_RECEIVE_ACCESS, wClient(win), win, events, count)) {
++    /* Not routed to the owner, but other clients may still get it: keep
++     * returning EVENT_NOT_DELIVERED instead of EVENT_SKIP. */
++    if (!ForceBlackBlocksClient(wClient(win)) &&
++        !XaceHook(XACE_RECEIVE_ACCESS, wClient(win), win, events, count)) {
+         int attempt = TryClientEvents(wClient(win), dev, events,
+                                       count, win->eventMask,
+                                       filter, grab);
+@@ -2254,6 +2258,9 @@ DeliverEventToInputClients(DeviceIntPtr dev, InputClients * inputclients,
+         if (IsWrongPointerBarrierClient(client, dev, events))
+             continue;
+ 
++        if (ForceBlackBlocksClient(client))
++            continue;
++
+         mask = GetEventMask(dev, events, inputclients);
+ 
+         if (XaceHook(XACE_RECEIVE_ACCESS, client, win, events, count))
+@@ -4361,8 +4368,9 @@ DeliverOneGrabbedEvent(InternalEvent *event, DeviceIntPtr dev,
+                      grab->window, xE, count))
+             deliveries = 1;     /* don't send, but pretend we did */
+         else if (level != CORE || !IsInterferingGrab(rClient(grab), dev, xE)) {
+-            deliveries = TryClientEvents(rClient(grab), dev,
+-                                         xE, count, mask, filter, grab);
++            if (!ForceBlackBlocksClient(rClient(grab)))
++                deliveries = TryClientEvents(rClient(grab), dev,
++                                             xE, count, mask, filter, grab);
+         }
+     }
+     else
+diff --git a/include/Makefile.am b/include/Makefile.am
+index 25b3a90..cbe3451 100644
+--- a/include/Makefile.am
++++ b/include/Makefile.am
+@@ -23,6 +23,7 @@ sdk_HEADERS =		\
+ 	extension.h	\
+ 	extinit.h	\
+ 	extnsionst.h	\
++	forceblack.h	\
+ 	fourcc.h	\
+ 	gc.h		\
+ 	gcstruct.h	\
 diff --git a/include/X11/extensions/forceblackproto.h b/include/X11/extensions/forceblackproto.h
 new file mode 100644
 index 0000000..a65f1e4
@@ -1417,6 +1673,53 @@ index 46081ad..80b97a4 100644
  #if defined(DRI3)
  extern void dri3_extension_init(void);
  #endif
+diff --git a/include/forceblack.h b/include/forceblack.h
+new file mode 100644
+index 0000000..63a2a33
+--- /dev/null
++++ b/include/forceblack.h
+@@ -0,0 +1,29 @@
++// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
++//
++// SPDX-License-Identifier: MIT
++
++/*
++ * Server-side hooks of the FORCE-BLACK extension that DIX needs: while a
++ * client holds a claim, physical (non-XTEST) input is delivered only to the
++ * clients holding a claim.
++ */
++
++#ifndef FORCEBLACK_H
++#define FORCEBLACK_H
++
++#include "input.h"
++#include "eventstr.h"
++
++/* Wrap the delivery of one input event.
++ * Returns the state to hand back to ForceBlackEndInputEvent(). */
++Bool ForceBlackBeginInputEvent(DeviceIntPtr dev, InternalEvent *event);
++void ForceBlackEndInputEvent(Bool saved);
++
++/* TRUE if this client must not receive the event being delivered. */
++Bool ForceBlackBlocksClient(ClientPtr client);
++
++/* TRUE if a claim is held and this client holds none: it gets no physical
++ * input at all, including through requests such as XQueryKeymap. */
++Bool ForceBlackDeniesClient(ClientPtr client);
++
++#endif                          /* FORCEBLACK_H */
+diff --git a/include/meson.build b/include/meson.build
+index dc785a3..09f8672 100644
+--- a/include/meson.build
++++ b/include/meson.build
+@@ -454,6 +454,7 @@ if build_xorg
+             'extension.h',
+             'extinit.h',
+             'extnsionst.h',
++            'forceblack.h',
+             'fourcc.h',
+             'gc.h',
+             'gcstruct.h',
 diff --git a/mi/miinitext.c b/mi/miinitext.c
 index 2e4aba5..012225f 100644
 --- a/mi/miinitext.c
@@ -1469,3 +1772,70 @@ index a98ae60..73034b9 100644
  void
  present_fake_screen_init(ScreenPtr screen);
  
+diff --git a/record/record.c b/record/record.c
+index e123867..2305296 100644
+--- a/record/record.c
++++ b/record/record.c
+@@ -45,6 +45,8 @@ and Jim Haggerty of Metheus.
+ #include "inputstr.h"
+ #include "eventconvert.h"
+ #include "scrnintstr.h"
++#include "opaque.h"
++#include "forceblack.h"
+ 
+ #include <stdio.h>
+ #include <assert.h>
+@@ -665,6 +667,10 @@ RecordADeliveredEventOrError(CallbackListPtr *pcbl, void *nulldata,
+ 
+     for (eci = 0; eci < numEnabledContexts; eci++) {
+         pContext = ppAllContexts[eci];
++        /* Same rule as in RecordADeviceEvent: a recording client without a
++         * FORCE-BLACK claim gets nothing while the session is blacked out. */
++        if (ForceBlackDeniesClient(pContext->pRecordingClient))
++            continue;
+         pRCAP = RecordFindClientOnContext(pContext, pClient->clientAsMask,
+                                           NULL);
+         if (pRCAP && (pRCAP->pDeliveredEventSet || pRCAP->pErrorSet)) {
+@@ -774,6 +780,11 @@ RecordADeviceEvent(CallbackListPtr *pcbl, void *nulldata, void *calldata)
+ 
+     for (eci = 0; eci < numEnabledContexts; eci++) {
+         pContext = ppAllContexts[eci];
++        /* A recording client without a FORCE-BLACK claim must not see the
++         * input of a blacked-out session, neither device events nor the
++         * events delivered to the claimant. */
++        if (ForceBlackDeniesClient(pContext->pRecordingClient))
++            continue;
+         for (pRCAP = pContext->pListOfRCAP; pRCAP; pRCAP = pRCAP->pNextRCAP) {
+             if (pRCAP->pDeviceEventSet) {
+                 int count;
+diff --git a/xkb/xkb.c b/xkb/xkb.c
+index 4df45d3..0cac4cf 100644
+--- a/xkb/xkb.c
++++ b/xkb/xkb.c
+@@ -38,6 +38,7 @@ THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ #include "extnsionst.h"
+ #include "extinit.h"
+ #include "xace.h"
++#include "forceblack.h"
+ #include "xkb.h"
+ #include "protocol-versions.h"
+ 
+@@ -608,6 +609,18 @@ ProcXkbGetState(ClientPtr client)
+         .compatState = xkb->compat_state,
+         .ptrBtnState = xkb->ptr_buttons
+     };
++    /* Held modifiers and buttons are input state: report none to a client that
++     * holds no FORCE-BLACK claim.  The reply must stay well formed instead of
++     * failing the request: libxkbcommon-x11 builds the client's xkb state from
++     * it, and a client that fails here drops every key event it receives next
++     * (Qt: "failed to create XKB state"). */
++    if (ForceBlackDeniesClient(client)) {
++        rep.mods = 0;
++        rep.baseMods = 0;
++        rep.latchedMods = 0;
++        rep.lockedMods = 0;
++        rep.ptrBtnState = 0;
++    }
+     if (client->swapped) {
+         swaps(&rep.sequenceNumber);
+         swaps(&rep.ptrBtnState);
