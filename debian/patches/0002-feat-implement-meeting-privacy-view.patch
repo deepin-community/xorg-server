@@ -231,11 +231,11 @@ Index: xorg-server/Xext/panoramiXprocs.c
      x = stuff->x;
      y = stuff->y;
      w = stuff->width;
-Index: xorg-server/Xext/shm.c
-===================================================================
---- xorg-server.orig/Xext/shm.c
-+++ xorg-server/Xext/shm.c
-@@ -623,6 +623,7 @@
+diff --git a/Xext/shm.c b/Xext/shm.c
+index 6b2fe6b..b829a38 100644
+--- a/Xext/shm.c
++++ b/Xext/shm.c
+@@ -623,6 +623,7 @@ ProcShmGetImage(ClientPtr client)
      ShmDescPtr shmdesc;
      VisualID visual = None;
      RegionPtr pVisibleRegion = NULL;
@@ -243,7 +243,7 @@ Index: xorg-server/Xext/shm.c
      int rc;
  
      REQUEST(xShmGetImageReq);
-@@ -636,7 +637,15 @@
+@@ -636,7 +637,16 @@ ProcShmGetImage(ClientPtr client)
      if (rc != Success)
          return rc;
  
@@ -257,10 +257,11 @@ Index: xorg-server/Xext/shm.c
 +        if (rc != Success)
 +            return rc;
 +    }
- 
++
      VERIFY_SHMPTR(stuff->shmseg, stuff->offset, TRUE, shmdesc, client);
-     if (pDraw->type == DRAWABLE_WINDOW) {
-@@ -703,6 +712,10 @@
+     if (!UaceCaptureShmResource(client, pDraw, stuff->shmseg))
+         return BadAlloc;
+@@ -712,6 +722,10 @@ ProcShmGetImage(ClientPtr client)
                      PixmapBytePad(stuff->width, pDraw->depth), pDraw,
                      stuff->x, stuff->y, stuff->width, stuff->height,
                      stuff->format, shmdesc->addr + stuff->offset);
@@ -271,16 +272,16 @@ Index: xorg-server/Xext/shm.c
      }
      else {
  
-@@ -731,7 +744,7 @@
+@@ -740,7 +754,7 @@ ProcShmGetImage(ClientPtr client)
          swapl(&xgi.size);
      }
  
--    if (!isWindowManager) {
-+    if (!isWindowManager && !privacyScreenView) {
+-    if (!isWindowManager && captureSource == pDraw) {
++    if (!isWindowManager && !privacyScreenView && captureSource == pDraw) {
          int depth = stuff->format == ZPixmap ? pDraw->depth : 1;
          int bitsPerPixel = stuff->format == ZPixmap ? pDraw->bitsPerPixel : 1;
          PixmapPtr pPix = GetScratchPixmapHeader(pDraw->pScreen, stuff->width,
-@@ -824,6 +837,11 @@
+@@ -833,6 +847,11 @@ ProcPanoramiXShmGetImage(ClientPtr client)
      if (rc != Success)
          return rc;
  
@@ -292,19 +293,20 @@ Index: xorg-server/Xext/shm.c
      VERIFY_SHMPTR(stuff->shmseg, stuff->offset, TRUE, shmdesc, client);
  
      x = stuff->x;
-Index: xorg-server/composite/compext.c
-===================================================================
---- xorg-server.orig/composite/compext.c
-+++ xorg-server/composite/compext.c
-@@ -47,6 +47,7 @@
- 
+
+diff --git a/composite/compext.c b/composite/compext.c
+index a63ea98..96f7ed3 100644
+--- a/composite/compext.c
++++ b/composite/compext.c
+@@ -48,6 +48,7 @@
  #include "compint.h"
+ #include "../dix/dispatch.h"
  #include "xace.h"
 +#include "../dix/dispatch.h"
  #include "protocol-versions.h"
  #include "extinit.h"
  
-@@ -241,6 +242,10 @@
+@@ -242,6 +243,10 @@ ProcCompositeNameWindowPixmap(ClientPtr client)
      if (!pWin->viewable)
          return BadMatch;
  
@@ -315,19 +317,20 @@ Index: xorg-server/composite/compext.c
      LEGAL_NEW_RESOURCE(stuff->pixmap, client);
  
      cw = GetCompWindow(pWin);
-Index: xorg-server/dix/dispatch.c
-===================================================================
---- xorg-server.orig/dix/dispatch.c
-+++ xorg-server/dix/dispatch.c
-@@ -131,6 +131,7 @@
- #include "client.h"
+
+diff --git a/dix/dispatch.c b/dix/dispatch.c
+index 9e129a3..e3433a1 100644
+--- a/dix/dispatch.c
++++ b/dix/dispatch.c
+@@ -132,6 +132,7 @@ int ProcInitialConnection();
  #include "xfixesint.h"
  #include "propertyst.h"
+ #include "damage.h"
 +#include "randrstr.h"
  
  #ifdef XSERVER_DTRACE
  #include "registry.h"
-@@ -1053,6 +1054,19 @@
+@@ -1699,6 +1700,19 @@ GetGeometry(ClientPtr client, xGetGeometryReply * rep)
          rep->x = rep->y = rep->borderWidth = 0;
      }
  
@@ -347,7 +350,7 @@ Index: xorg-server/dix/dispatch.c
      return Success;
  }
  
-@@ -1781,6 +1795,7 @@
+@@ -2427,6 +2441,7 @@ ProcCopyArea(ClientPtr client)
      DrawablePtr pDst;
      DrawablePtr pSrc;
      GC *pGC;
@@ -355,7 +358,7 @@ Index: xorg-server/dix/dispatch.c
  
      REQUEST(xCopyAreaReq);
      RegionPtr pRgn;
-@@ -1802,6 +1817,14 @@
+@@ -2448,6 +2463,14 @@ ProcCopyArea(ClientPtr client)
      else
          pSrc = pDst;
  
@@ -367,10 +370,10 @@ Index: xorg-server/dix/dispatch.c
 +            return rc;
 +    }
 +
-     pRgn = (*pGC->ops->CopyArea) (pSrc, pDst, pGC, stuff->srcX, stuff->srcY,
-                                   stuff->width, stuff->height,
-                                   stuff->dstX, stuff->dstY);
-@@ -1847,6 +1870,10 @@
+     DrawablePtr captureSource = pSrc;
+     /* In-place copies are application drawing, so keep their original source. */
+     if (pSrc != pDst) {
+@@ -2503,6 +2526,10 @@ ProcCopyPlane(ClientPtr client)
      else
          psrcDraw = pdstDraw;
  
@@ -381,7 +384,7 @@ Index: xorg-server/dix/dispatch.c
      /* Check to see if stuff->bitPlane has exactly ONE good bit set */
      if (stuff->bitPlane == 0 || (stuff->bitPlane & (stuff->bitPlane - 1)) ||
          (stuff->bitPlane > (1L << (psrcDraw->depth - 1)))) {
-@@ -2631,6 +2658,146 @@
+@@ -3041,6 +3068,146 @@ Bool IsClientWindowManager(ClientPtr client, ScreenPtr pScreen)
      return (pSel->client == client);
  }
  
@@ -528,7 +531,7 @@ Index: xorg-server/dix/dispatch.c
  static int
  DoGetImage(ClientPtr client, int format, Drawable drawable,
             int x, int y, int width, int height,
-@@ -2639,6 +2806,7 @@
+@@ -3049,6 +3216,7 @@ DoGetImage(ClientPtr client, int format, Drawable drawable,
      DrawablePtr pDraw, pBoundingDraw;
      int nlines, linesPerBuf, rc;
      int linesDone;
@@ -536,7 +539,7 @@ Index: xorg-server/dix/dispatch.c
  
      /* coordinates relative to the bounding drawable */
      int relx, rely;
-@@ -2660,7 +2828,15 @@
+@@ -3070,7 +3238,15 @@ DoGetImage(ClientPtr client, int format, Drawable drawable,
  
      relx = x;
      rely = y;
@@ -550,25 +553,29 @@ Index: xorg-server/dix/dispatch.c
 +        if (rc != Success)
 +            return rc;
 +    }
- 
-     if (pDraw->type == DRAWABLE_WINDOW) {
-         WindowPtr pWin = (WindowPtr) pDraw;
-@@ -2789,9 +2965,13 @@
+     if (UaceWaitForCapture(client, pDraw))
+         return Success;
+     DrawablePtr captureSource = UaceCaptureDrawable(client, pDraw);
+@@ -3203,11 +3379,14 @@ DoGetImage(ClientPtr client, int format, Drawable drawable,
+                                 nlines, format, pBuf);
  
              /* Note that this is NOT a call to WriteSwappedDataToClient,
-                as we do NOT byte swap */
+-                as we do NOT byte swap */
++               as we do NOT byte swap */
 +            if (privacyScreenView) {
 +                MeetingPrivacyFillScreenView(pDraw, x, y + linesDone,
 +                                             width, nlines, pBuf);
 +            }
              ReformatImage(pBuf, (int) (nlines * widthBytesLine),
-                           BitsPerPixel(pDraw->depth), ClientOrder(client));
--            if (!isWindowManager) {
-+            if (!isWindowManager && !privacyScreenView) {
+-                        BitsPerPixel(pDraw->depth), ClientOrder(client));
+-
+-            if (!isWindowManager && captureSource == pDraw) {
++                          BitsPerPixel(pDraw->depth), ClientOrder(client));
++            if (!isWindowManager && !privacyScreenView && captureSource == pDraw) {
                  PixmapPtr pPix = GetScratchPixmapHeader(pDraw->pScreen, width, nlines, pDraw->depth, pDraw->bitsPerPixel, widthBytesLine, (void *) pBuf);
                  UaceCensorImage(client, pDraw, &pPix->drawable, x, y + linesDone, width, nlines);
                  FreeScratchPixmapHeader(pPix);
-@@ -4189,6 +4369,7 @@
+@@ -4605,6 +4784,7 @@ SendConnSetup(ClientPtr client, const char *reason)
      xWindowRoot *root;
      int i;
      int numScreens;
@@ -576,7 +583,7 @@ Index: xorg-server/dix/dispatch.c
      char *lConnectionInfo;
      xConnSetupPrefix *lconnSetupPrefix;
  
-@@ -4210,6 +4391,16 @@
+@@ -4626,6 +4806,16 @@ SendConnSetup(ClientPtr client, const char *reason)
  
      numScreens = screenInfo.numScreens;
      lConnectionInfo = ConnectionInfo;
@@ -593,7 +600,7 @@ Index: xorg-server/dix/dispatch.c
      lconnSetupPrefix = &connSetupPrefix;
  
      /* We're about to start speaking X protocol back to the client by
-@@ -4242,6 +4433,14 @@
+@@ -4658,6 +4848,14 @@ SendConnSetup(ClientPtr client, const char *reason)
          WindowPtr pRoot = screenInfo.screens[i]->root;
  
          root->currentInputMask = pRoot->eventMask | wOtherEventMasks(pRoot);
@@ -608,7 +615,7 @@ Index: xorg-server/dix/dispatch.c
          pDepth = (xDepth *) (root + 1);
          for (j = 0; j < root->nDepths; j++) {
              pDepth = (xDepth *) (((char *) (pDepth + 1)) +
-@@ -4270,6 +4469,8 @@
+@@ -4686,6 +4884,8 @@ SendConnSetup(ClientPtr client, const char *reason)
          clientinfo.setup = (xConnSetup *) lConnectionInfo;
          CallCallbacks((&ClientStateCallback), (void *) &clientinfo);
      }
@@ -617,11 +624,12 @@ Index: xorg-server/dix/dispatch.c
      CancelDispatchExceptionTimer();
      return Success;
  }
-Index: xorg-server/dix/dispatch.h
-===================================================================
---- xorg-server.orig/dix/dispatch.h
-+++ xorg-server/dix/dispatch.h
-@@ -150,4 +150,13 @@
+
+diff --git a/dix/dispatch.h b/dix/dispatch.h
+index a0445d5..535fdbb 100644
+--- a/dix/dispatch.h
++++ b/dix/dispatch.h
+@@ -158,4 +158,13 @@ int CreateCensorImage(ClientPtr client, GCPtr pGC, DrawablePtr pDraw,
          const BoxRec *imageBox, xRectangle *rect, unsigned int bgPixel,
          unsigned int lockPixel);
  
@@ -635,6 +643,7 @@ Index: xorg-server/dix/dispatch.h
 +                                  int height, char *buf);
 +
  #endif                          /* DISPATCH_H */
+
 Index: xorg-server/dix/property.c
 ===================================================================
 --- xorg-server.orig/dix/property.c
@@ -782,19 +791,11 @@ Index: xorg-server/dix/property.c
  /*
   *  Return type, format, value to client
   */
-Index: xorg-server/dri3/dri3_request.c
-===================================================================
---- xorg-server.orig/dri3/dri3_request.c
-+++ xorg-server/dri3/dri3_request.c
-@@ -21,6 +21,7 @@
-  */
- 
- #include "dri3_priv.h"
-+#include "../dix/dispatch.h"
- #include <syncsrv.h>
- #include <unistd.h>
- #include <xace.h>
-@@ -249,6 +250,11 @@
+diff --git a/dri3/dri3_request.c b/dri3/dri3_request.c
+index 9aef65a..8f30aae 100644
+--- a/dri3/dri3_request.c
++++ b/dri3/dri3_request.c
+@@ -250,6 +250,10 @@ proc_dri3_buffer_from_pixmap(ClientPtr client)
          return rc;
      }
  
@@ -802,11 +803,10 @@ Index: xorg-server/dri3/dri3_request.c
 +    if (MeetingPrivacyViewActive(client, pixmap->drawable.pScreen) &&
 +        MeetingPrivacyIsScreenLevel(&pixmap->drawable))
 +        return BadMatch;
-+
-     rep.width = pixmap->drawable.width;
-     rep.height = pixmap->drawable.height;
-     rep.depth = pixmap->drawable.depth;
-@@ -515,6 +521,11 @@
+     if (UaceWaitForCapture(client, &pixmap->drawable))
+         return Success;
+     pixmap = UaceExportCapturePixmap(client, pixmap);
+@@ -522,6 +526,10 @@ proc_dri3_buffers_from_pixmap(ClientPtr client)
          return rc;
      }
  
@@ -814,10 +814,10 @@ Index: xorg-server/dri3/dri3_request.c
 +    if (MeetingPrivacyViewActive(client, pixmap->drawable.pScreen) &&
 +        MeetingPrivacyIsScreenLevel(&pixmap->drawable))
 +        return BadMatch;
-+
-     num_fds = dri3_fds_from_pixmap(pixmap, fds, strides, offsets, &modifier);
-     if (num_fds == 0)
-         return BadPixmap;
+     if (UaceWaitForCapture(client, &pixmap->drawable))
+         return Success;
+     pixmap = UaceExportCapturePixmap(client, pixmap);
+
 Index: xorg-server/randr/Makefile.am
 ===================================================================
 --- xorg-server.orig/randr/Makefile.am
