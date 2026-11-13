@@ -46,18 +46,12 @@ Influence:
 4. 验证审查覆盖层在受保护区域正确显示
 5. 测试屏幕捕获操作期间的性能影响
 6. 验证保护功能在共享内存和直接复制方法中均有效
----
- Xext/shm.c       |  16 +++
- dix/dispatch.c   | 341 ++++++++++++++++++++++++++++++++++++++++++++++-
- dix/dispatch.h   |   5 +
- include/window.h |   4 +
- 4 files changed, 364 insertions(+), 2 deletions(-)
 
-Index: xorg-server/Xext/shm.c
-===================================================================
---- xorg-server.orig/Xext/shm.c
-+++ xorg-server/Xext/shm.c
-@@ -60,6 +60,7 @@ in this Software without prior written a
+diff --git a/Xext/shm.c b/Xext/shm.c
+index 071bd1a..6b2fe6b 100644
+--- a/Xext/shm.c
++++ b/Xext/shm.c
+@@ -60,6 +60,7 @@ in this Software without prior written authorization from The Open Group.
  #include <sys/mman.h>
  #include "protocol-versions.h"
  #include "busfault.h"
@@ -65,22 +59,65 @@ Index: xorg-server/Xext/shm.c
  
  /* Needed for Solaris cross-zone shared memory extension */
  #ifdef HAVE_SHMCTL64
-@@ -634,6 +635,9 @@ ProcShmGetImage(ClientPtr client)
+@@ -634,7 +635,18 @@ ProcShmGetImage(ClientPtr client)
      rc = dixLookupDrawable(&pDraw, stuff->drawable, client, 0, DixReadAccess);
      if (rc != Success)
          return rc;
 +
 +    Bool isWindowManager = IsClientWindowManager(client, pDraw->pScreen);
-+
      VERIFY_SHMPTR(stuff->shmseg, stuff->offset, TRUE, shmdesc, client);
++    if (!UaceCaptureShmResource(client, pDraw, stuff->shmseg))
++        return BadAlloc;
++    if (UaceWaitForCapture(client, pDraw))
++        return Success;
++    DrawablePtr captureSource = UaceCaptureDrawable(client, pDraw);
++    if (!captureSource)
++        return BadAlloc;
++    int captureBorder = captureSource != pDraw && pDraw->type == DRAWABLE_WINDOW ? wBorderWidth((WindowPtr)pDraw) : 0;
++
      if (pDraw->type == DRAWABLE_WINDOW) {
          if (   /* check for being viewable */
-@@ -726,6 +730,18 @@ ProcShmGetImage(ClientPtr client)
+                !((WindowPtr) pDraw)->realized ||
+@@ -690,11 +702,12 @@ ProcShmGetImage(ClientPtr client)
+         /* nothing to do */
+     }
+     else if (stuff->format == ZPixmap) {
+-        (*pDraw->pScreen->GetImage) (pDraw, stuff->x, stuff->y,
+-                                     stuff->width, stuff->height,
+-                                     stuff->format, stuff->planeMask,
+-                                     shmdesc->addr + stuff->offset);
+-        if (pVisibleRegion)
++        (*pDraw->pScreen->GetImage) (captureSource, stuff->x + captureBorder, stuff->y + captureBorder,
++                                stuff->width, stuff->height,
++                                stuff->format, stuff->planeMask,
++                                shmdesc->addr + stuff->offset);
++
++        if (pVisibleRegion && captureSource == pDraw)
+             XaceCensorImage(client, pVisibleRegion,
+                     PixmapBytePad(stuff->width, pDraw->depth), pDraw,
+                     stuff->x, stuff->y, stuff->width, stuff->height,
+@@ -705,12 +718,12 @@ ProcShmGetImage(ClientPtr client)
+         length = stuff->offset;
+         for (; plane; plane >>= 1) {
+             if (stuff->planeMask & plane) {
+-                (*pDraw->pScreen->GetImage) (pDraw,
+-                                             stuff->x, stuff->y,
++                (*pDraw->pScreen->GetImage) (captureSource,
++                                             stuff->x + captureBorder, stuff->y + captureBorder,
+                                              stuff->width, stuff->height,
+                                              stuff->format, plane,
+                                              shmdesc->addr + length);
+-                if (pVisibleRegion)
++                if (pVisibleRegion && captureSource == pDraw)
+                     XaceCensorImage(client, pVisibleRegion,
+                             BitmapBytePad(stuff->width), pDraw,
+                             stuff->x, stuff->y, stuff->width, stuff->height,
+@@ -726,6 +739,18 @@ ProcShmGetImage(ClientPtr client)
          swapl(&xgi.visual);
          swapl(&xgi.size);
      }
 +
-+    if (!isWindowManager) {
++    if (!isWindowManager && captureSource == pDraw) {
 +        int depth = stuff->format == ZPixmap ? pDraw->depth : 1;
 +        int bitsPerPixel = stuff->format == ZPixmap ? pDraw->bitsPerPixel : 1;
 +        PixmapPtr pPix = GetScratchPixmapHeader(pDraw->pScreen, stuff->width,
@@ -94,10 +131,32 @@ Index: xorg-server/Xext/shm.c
      WriteToClient(client, sizeof(xShmGetImageReply), &xgi);
  
      return Success;
-Index: xorg-server/dix/dispatch.c
-===================================================================
---- xorg-server.orig/dix/dispatch.c
-+++ xorg-server/dix/dispatch.c
+diff --git a/composite/compext.c b/composite/compext.c
+index 34a2a53..a63ea98 100644
+--- a/composite/compext.c
++++ b/composite/compext.c
+@@ -46,6 +46,7 @@
+ #endif
+ 
+ #include "compint.h"
++#include "../dix/dispatch.h"
+ #include "xace.h"
+ #include "protocol-versions.h"
+ #include "extinit.h"
+@@ -257,6 +258,9 @@ ProcCompositeNameWindowPixmap(ClientPtr client)
+     if (rc != Success)
+         return rc;
+ 
++    pPixmap = UaceNameCapturePixmap(client, pWin, pPixmap);
++    if (!pPixmap)
++        return BadAlloc;
+     ++pPixmap->refcnt;
+ 
+     if (!AddResource(stuff->pixmap, RT_PIXMAP, (void *) pPixmap))
+diff --git a/dix/dispatch.c b/dix/dispatch.c
+index 6f4e349..9e129a3 100644
+--- a/dix/dispatch.c
++++ b/dix/dispatch.c
 @@ -106,6 +106,7 @@ Equipment Corporation.
  int ProcInitialConnection();
  #endif
@@ -106,33 +165,415 @@ Index: xorg-server/dix/dispatch.c
  #include "windowstr.h"
  #include <X11/fonts/fontstruct.h>
  #include <X11/fonts/libxfont2.h>
-@@ -129,6 +130,7 @@ int ProcInitialConnection();
+@@ -129,6 +130,8 @@ int ProcInitialConnection();
  #include "xkbsrv.h"
  #include "client.h"
  #include "xfixesint.h"
 +#include "propertyst.h"
++#include "damage.h"
  
  #ifdef XSERVER_DTRACE
  #include "registry.h"
-@@ -143,6 +145,17 @@ int ProcInitialConnection();
+@@ -143,6 +146,398 @@ int ProcInitialConnection();
  #define BITCLEAR(buf, i) MASKWORD(buf, i) &= ~BITMASK(i)
  #define GETBIT(buf, i) (MASKWORD(buf, i) & BITMASK(i))
  
 +int protectedWindowCount = 0;
 +Window *protectedWindowList = NULL;
 +
-+/* Cache the geometry of recently deleted windows for XSHM recording */
-+typedef struct {
-+    struct xorg_list list;
-+    Window id;
-+    int x, y, width, height;
-+} UaceDeletedWindowCacheRec;
-+static struct xorg_list uaceDeletedCache = { &uaceDeletedCache, &uaceDeletedCache };
++#define UACE_CAPTURE_MASK_COLOR 0xffd4d4d4
++#define UACE_CAPTURE_WAIT_TIMEOUT_MS 250
++
++/* KWin publishes a complete capture pixmap; the display pixmap stays untouched. */
++static ClientPtr uaceCaptureClient;
++static Window uaceCaptureWindow;
++static PixmapPtr uaceCapturePixmap;
++static PixmapPtr uaceCaptureFallback[33];
++static CARD32 uaceCaptureGeneration = 1;
++static Bool uaceCaptureReady;
++static Bool uaceCaptureActive;
++static Bool uaceCaptureConsumers[MAXCLIENTS];
++static Bool uaceCaptureRequests[MAXCLIENTS];
++static OsTimerPtr uaceWaitTimers[MAXCLIENTS];
++static Bool uaceWaitExpired[MAXCLIENTS];
++static CARD32 uaceCaptureResources[MAXCLIENTS];
++static CARD32 uaceCaptureConsumerCount;
++static CARD32 uaceCaptureDesktopProxies;
++static Bool uaceCaptureCallbackInstalled;
++static GCPtr uaceCaptureGC;
++static void UaceUpdateCaptureProxies(void);
++static Bool UaceDesktopSource(ClientPtr client, DrawablePtr source);
++
++static void
++UaceReleaseCapturePixmap(PixmapPtr *pixmap)
++{
++    if (*pixmap) {
++        (*(*pixmap)->drawable.pScreen->DestroyPixmap)(*pixmap);
++        *pixmap = NULL;
++    }
++}
++
++static Bool
++UaceCaptureIsCompositor(ClientPtr client, ScreenPtr screen)
++{
++    if (client == serverClient || IsClientWindowManager(client, screen))
++        return TRUE;
++    /* GLX and Qt can use separate X connections within the compositor process. */
++    return uaceCaptureClient && client->clientIds && uaceCaptureClient->clientIds &&
++        client->clientIds->pid > 0 && client->clientIds->pid == uaceCaptureClient->clientIds->pid;
++}
++
++static Bool
++UaceWakeCapture(ClientPtr client, void *closure)
++{
++    TimerFree(uaceWaitTimers[client->index]);
++    uaceWaitTimers[client->index] = NULL;
++    ClientWakeup(client);
++    return TRUE;
++}
++
++static CARD32
++UaceExpireCapture(OsTimerPtr timer, CARD32 now, void *data)
++{
++    ClientPtr client = data;
++    uaceWaitExpired[client->index] = TRUE;
++    ClientSignal(client);
++    /* DoTimer unlinks the timer before calling us. Returning zero leaves the
++     * timer allocated for UaceWakeCapture or UaceCaptureClientState to free. */
++    return 0;
++}
++
++static void
++UaceNotifyCaptureState(void)
++{
++    xEvent event = {0};
++    if (!uaceCaptureClient)
++        return;
++    event.u.u.type = ClientMessage;
++    event.u.u.detail = 32;
++    event.u.clientMessage.window = uaceCaptureWindow;
++    event.u.clientMessage.u.l.type = MakeAtom("_DEEPIN_CAPTURE_STATE", 21, TRUE);
++    event.u.clientMessage.u.l.longs0 = uaceCaptureGeneration;
++    WriteEventsToClient(uaceCaptureClient, 1, &event);
++}
++
++static void
++UaceUpdateCaptureConsumer(ClientPtr client)
++{
++    int index = client->index;
++    Bool active = client->clientState != ClientStateGone &&
++        client->clientState != ClientStateRetained &&
++        (uaceCaptureRequests[index] || uaceCaptureResources[index]);
++    if (active == uaceCaptureConsumers[index])
++        return;
++    Bool wasEmpty = uaceCaptureConsumerCount == 0;
++    uaceCaptureConsumers[index] = active;
++    if (active)
++        uaceCaptureConsumerCount++;
++    else
++        uaceCaptureConsumerCount--;
++    if (wasEmpty && uaceCaptureActive)
++        uaceCaptureReady = FALSE;
++    if (wasEmpty || !uaceCaptureConsumerCount)
++        UaceNotifyCaptureState();
++}
++
++static int
++UaceDeleteCaptureResource(void *value, XID id)
++{
++    ClientPtr client = value;
++    uaceCaptureResources[client->index]--;
++    UaceUpdateCaptureConsumer(client);
++    return Success;
++}
++
++Bool
++UaceCaptureShmResource(ClientPtr client, DrawablePtr source, XID id)
++{
++    static RESTYPE resourceType;
++    static unsigned long generation;
++    void *existing;
++    if (CLIENT_ID(id) != client->index || !UaceDesktopSource(client, source))
++        return TRUE;
++    if (!resourceType || generation != serverGeneration) {
++        resourceType = CreateNewResourceType(UaceDeleteCaptureResource, "capture SHM reader");
++        if (!resourceType)
++            return FALSE;
++        generation = serverGeneration;
++    }
++    if (dixLookupResourceByType(&existing, id, resourceType, client, DixReadAccess) == Success)
++        return TRUE;
++    uaceCaptureResources[client->index]++;
++    UaceUpdateCaptureConsumer(client);
++    return AddResource(id, resourceType, client);
++}
++
++static void
++UaceCaptureClientState(CallbackListPtr *list, void *closure, void *data)
++{
++    NewClientInfoRec *info = data;
++    if (info->client->clientState != ClientStateGone && info->client->clientState != ClientStateRetained)
++        return;
++    TimerFree(uaceWaitTimers[info->client->index]);
++    uaceWaitTimers[info->client->index] = NULL;
++    uaceWaitExpired[info->client->index] = FALSE;
++    uaceCaptureRequests[info->client->index] = FALSE;
++    UaceUpdateCaptureConsumer(info->client);
++    if (info->client == uaceCaptureClient) {
++        uaceCaptureClient = NULL;
++        uaceCaptureWindow = None;
++        UaceReleaseCapturePixmap(&uaceCapturePixmap);
++        for (int depth = 1; depth <= 32; ++depth)
++            UaceReleaseCapturePixmap(&uaceCaptureFallback[depth]);
++        uaceCaptureReady = FALSE;
++        uaceCaptureActive = protectedWindowCount > 0;
++        if (uaceCaptureGC) {
++            FreeScratchGC(uaceCaptureGC);
++            uaceCaptureGC = NULL;
++        }
++        UaceUpdateCaptureProxies();
++        ClientSignalAll(CLIENT_SIGNAL_ANY, UaceWakeCapture, NULL);
++    }
++    if (!uaceCaptureClient && !uaceCaptureConsumerCount) {
++        DeleteCallback(&ClientStateCallback, UaceCaptureClientState, NULL);
++        uaceCaptureCallbackInstalled = FALSE;
++    }
++}
++
++static void
++UaceInvalidateCapture(void)
++{
++    uaceCaptureGeneration++;
++    uaceCaptureReady = FALSE;
++    uaceCaptureActive = uaceCaptureClient || protectedWindowCount > 0;
++    if (uaceCapturePixmap && uaceCaptureGC) {
++        ChangeGCVal value;
++        xRectangle rect = {0, 0, uaceCapturePixmap->drawable.width, uaceCapturePixmap->drawable.height};
++        value.val = UACE_CAPTURE_MASK_COLOR;
++        ChangeGC(NullClient, uaceCaptureGC, GCForeground, &value);
++        ValidateGC(&uaceCapturePixmap->drawable, uaceCaptureGC);
++        (*uaceCaptureGC->ops->PolyFillRect)(&uaceCapturePixmap->drawable, uaceCaptureGC, 1, &rect);
++    }
++    UaceUpdateCaptureProxies();
++    UaceNotifyCaptureState();
++}
++
++_X_EXPORT int
++UaceCaptureQuery(ClientPtr client, Window window, Bool registering)
++{
++    WindowPtr win;
++    ScreenPtr screen = screenInfo.screens[0];
++    int rc;
++    if (registering) {
++        if (!IsClientWindowManager(client, screen))
++            return BadAccess;
++        if (window) {
++            rc = dixLookupWindow(&win, window, client, DixReadAccess);
++            if (rc != Success)
++                return rc;
++            if (CLIENT_ID(window) != client->index || win->drawable.pScreen != screen)
++                return BadAccess;
++        }
++        if (uaceCaptureClient && uaceCaptureClient != client)
++            return BadAccess;
++        if (window && !uaceCaptureGC) {
++            uaceCaptureGC = GetScratchGC(screen->rootDepth, screen);
++            if (!uaceCaptureGC)
++                return BadAlloc;
++        }
++        if (!uaceCaptureCallbackInstalled && window &&
++            !AddCallback(&ClientStateCallback, UaceCaptureClientState, NULL)) {
++            FreeScratchGC(uaceCaptureGC);
++            uaceCaptureGC = NULL;
++            return BadAlloc;
++        }
++        if (window)
++            uaceCaptureCallbackInstalled = TRUE;
++        uaceCaptureClient = window ? client : NULL;
++        uaceCaptureActive = protectedWindowCount > 0;
++        uaceCaptureWindow = window;
++        UaceReleaseCapturePixmap(&uaceCapturePixmap);
++        for (int depth = 1; depth <= 32; ++depth)
++            UaceReleaseCapturePixmap(&uaceCaptureFallback[depth]);
++        uaceCaptureReady = FALSE;
++        if (!window && uaceCaptureGC) {
++            FreeScratchGC(uaceCaptureGC);
++            uaceCaptureGC = NULL;
++        }
++        /* Existing GPU handles remain readable while the compositor restarts. */
++        UaceUpdateCaptureProxies();
++        if (!window)
++            ClientSignalAll(CLIENT_SIGNAL_ANY, UaceWakeCapture, NULL);
++    }
++    struct {
++        BYTE type;
++        BYTE success;
++        CARD16 sequenceNumber;
++        CARD32 length;
++        CARD32 generation;
++        CARD32 count;
++        CARD32 provider;
++        CARD32 consumers;
++        CARD32 active;
++        CARD32 desktopProxies;
++    } reply = {
++        .type = X_Reply,
++        .success = 1,
++        .sequenceNumber = client->sequence,
++        .length = protectedWindowCount,
++        .generation = uaceCaptureGeneration,
++        .count = protectedWindowCount,
++        .provider = uaceCaptureWindow,
++        .consumers = uaceCaptureConsumerCount,
++        .active = uaceCaptureActive,
++        .desktopProxies = uaceCaptureDesktopProxies
++    };
++    WriteToClient(client, sizeof(reply), &reply);
++    /* The registry stays owned here; Window can be wider than the wire CARD32. */
++    for (int i = 0; i < protectedWindowCount; ++i) {
++        CARD32 id = protectedWindowList[i];
++        WriteToClient(client, sizeof(id), &id);
++    }
++    return Success;
++}
++
++_X_EXPORT int
++UaceCapturePublish(ClientPtr client, Pixmap pixmap, CARD32 generation, CARD32 active)
++{
++    PixmapPtr image;
++    ScreenPtr screen = screenInfo.screens[0];
++    int rc;
++    if (client != uaceCaptureClient || !IsClientWindowManager(client, screen))
++        return BadAccess;
++    if (generation != uaceCaptureGeneration)
++        return Success;
++    rc = dixLookupResourceByType((void **)&image, pixmap, RT_PIXMAP, client, DixReadAccess);
++    if (rc != Success)
++        return rc;
++    if (CLIENT_ID(pixmap) != client->index || image->drawable.pScreen != screen ||
++        image->drawable.depth != screen->rootDepth ||
++        image->drawable.width != screen->width || image->drawable.height != screen->height)
++        return BadMatch;
++    if (uaceCapturePixmap && (uaceCapturePixmap->drawable.width != screen->width ||
++                              uaceCapturePixmap->drawable.height != screen->height))
++        UaceReleaseCapturePixmap(&uaceCapturePixmap);
++    if (!uaceCapturePixmap)
++        uaceCapturePixmap = (*screen->CreatePixmap)(screen, screen->width, screen->height,
++                                                   screen->rootDepth, CREATE_PIXMAP_USAGE_SHARED);
++    if (!uaceCapturePixmap)
++        return BadAlloc;
++    ValidateGC(&uaceCapturePixmap->drawable, uaceCaptureGC);
++    (*uaceCaptureGC->ops->CopyArea)(&image->drawable, &uaceCapturePixmap->drawable,
++                                  uaceCaptureGC, 0, 0, screen->width, screen->height, 0, 0);
++    uaceCaptureReady = TRUE;
++    uaceCaptureActive = active || protectedWindowCount > 0;
++    UaceUpdateCaptureProxies();
++    ClientSignalAll(CLIENT_SIGNAL_ANY, UaceWakeCapture, NULL);
++    return Success;
++}
++
++static Bool
++UaceDesktopSource(ClientPtr client, DrawablePtr source)
++{
++    ScreenPtr screen = source->pScreen;
++    WindowPtr window;
++    if (screen != screenInfo.screens[0] || UaceCaptureIsCompositor(client, screen) ||
++        source->depth != screen->rootDepth)
++        return FALSE;
++    if (source->type == DRAWABLE_WINDOW) {
++        window = (WindowPtr)source;
++        if (window != screen->root) {
++            /* Composite's overlay and its children are server-owned desktop targets. */
++            while (window->parent && window->parent != screen->root)
++                window = window->parent;
++            if (CLIENT_ID(window->drawable.id) != 0 ||
++                window->drawable.width != screen->width || window->drawable.height != screen->height)
++                return FALSE;
++        }
++    } else if (source != &(*screen->GetScreenPixmap)(screen)->drawable) {
++        return FALSE;
++    }
++    return TRUE;
++}
++
++static Bool
++UaceProtectedDrawable(DrawablePtr source)
++{
++    ScreenPtr screen = source->pScreen;
++    for (int i = 0; i < protectedWindowCount; ++i) {
++        WindowPtr window;
++        if (source->type == DRAWABLE_WINDOW && protectedWindowList[i] == screen->root->drawable.id)
++            return TRUE;
++        if (dixLookupWindow(&window, protectedWindowList[i], serverClient, DixReadAccess) != Success ||
++            window->drawable.pScreen != screen)
++            continue;
++        PixmapPtr pixmap = (*screen->GetWindowPixmap)(window);
++        if (source->type == DRAWABLE_PIXMAP && pixmap && source == &pixmap->drawable)
++            return TRUE;
++        if (source->type == DRAWABLE_WINDOW) {
++            for (WindowPtr parent = (WindowPtr)source; parent; parent = parent->parent) {
++                if (parent == window)
++                    return TRUE;
++            }
++        }
++        for (WindowPtr parent = window; parent; parent = parent->parent) {
++            if (source == &parent->drawable)
++                return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++DrawablePtr
++UaceCaptureDrawable(ClientPtr client, DrawablePtr source)
++{
++    ScreenPtr screen = source->pScreen;
++    if (UaceCaptureProxyWindow(source) || screen != screenInfo.screens[0] ||
++        UaceCaptureIsCompositor(client, screen))
++        return source;
++    Bool desktop = UaceDesktopSource(client, source);
++    if (desktop ? !uaceCaptureActive : !UaceProtectedDrawable(source))
++        return source;
++    if (desktop && uaceCaptureReady && uaceCapturePixmap &&
++        uaceCapturePixmap->drawable.width == screen->width &&
++        uaceCapturePixmap->drawable.height == screen->height)
++        return &uaceCapturePixmap->drawable;
++    if (source->depth > 32)
++        return NULL;
++    PixmapPtr *fallback = &uaceCaptureFallback[source->depth];
++    int border = source->type == DRAWABLE_WINDOW ? wBorderWidth((WindowPtr)source) : 0;
++    int width = max(screen->width, source->width + 2 * border);
++    int height = max(screen->height, source->height + 2 * border);
++    if (width > UINT16_MAX || height > UINT16_MAX)
++        return NULL;
++    if (*fallback && ((*fallback)->drawable.pScreen != screen ||
++                      (*fallback)->drawable.width < width || (*fallback)->drawable.height < height))
++        UaceReleaseCapturePixmap(fallback);
++    if (!*fallback) {
++        GCPtr gc;
++        ChangeGCVal value;
++        xRectangle rect = {0, 0, width, height};
++        *fallback = (*screen->CreatePixmap)(screen, width, height, source->depth, 0);
++        if (!*fallback)
++            return NULL;
++        gc = GetScratchGC(source->depth, screen);
++        if (!gc) {
++            UaceReleaseCapturePixmap(fallback);
++            return NULL;
++        }
++        value.val = UACE_CAPTURE_MASK_COLOR;
++        ChangeGC(NullClient, gc, GCForeground, &value);
++        ValidateGC(&(*fallback)->drawable, gc);
++        (*gc->ops->PolyFillRect)(&(*fallback)->drawable, gc, 1, &rect);
++        FreeScratchGC(gc);
++    }
++    return &(*fallback)->drawable;
++}
 +
  xConnSetupPrefix connSetupPrefix;
  
  PaddingInfo PixmapWidthPaddingInfo[33];
-@@ -150,6 +163,9 @@ PaddingInfo PixmapWidthPaddingInfo[33];
+@@ -150,10 +545,270 @@ PaddingInfo PixmapWidthPaddingInfo[33];
  static ClientPtr grabClient;
  static ClientPtr currentClient; /* Client for the request currently being dispatched */
  
@@ -142,20 +583,331 @@ Index: xorg-server/dix/dispatch.c
  #define GrabNone 0
  #define GrabActive 1
  static int grabState = GrabNone;
-@@ -1789,6 +1805,12 @@ ProcCopyArea(ClientPtr client)
-     pRgn = (*pGC->ops->CopyArea) (pSrc, pDst, pGC, stuff->srcX, stuff->srcY,
+ static long grabWaiters[mskcnt];
++typedef struct {
++    struct xorg_list list;
++    Window window;
++    ClientPtr client;
++    XID resource;
++    PixmapPtr source, image;
++    DamagePtr damage;
++    GCPtr gc;
++    Bool masked, dirty, desktop;
++} UaceCaptureProxyRec;
++
++static struct xorg_list uaceCaptureProxies = { &uaceCaptureProxies, &uaceCaptureProxies };
++static RESTYPE uaceCaptureProxyType;
++static unsigned long uaceCaptureProxyGeneration;
++
++static Bool
++UaceProxyProtected(UaceCaptureProxyRec *proxy)
++{
++    WindowPtr window;
++    ScreenPtr screen = proxy->source->drawable.pScreen;
++    for (int i = 0; i < protectedWindowCount; ++i) {
++        if (protectedWindowList[i] == screen->root->drawable.id)
++            return TRUE;
++    }
++    if (dixLookupWindow(&window, proxy->window, serverClient, DixReadAccess) != Success ||
++        !window->viewable)
++        return proxy->masked;
++    return UaceProtectedDrawable(&window->drawable) || UaceProtectedDrawable(&proxy->source->drawable);
++}
++
++static void
++UaceUpdateCaptureProxy(UaceCaptureProxyRec *proxy, RegionPtr damage)
++{
++    PixmapPtr source = proxy->desktop && uaceCaptureReady ? uaceCapturePixmap : proxy->source;
++    Bool masked = proxy->desktop ? (uaceCaptureActive && !uaceCaptureReady) : UaceProxyProtected(proxy);
++    if (masked) {
++        if (!proxy->masked) {
++            xRectangle rect = {0, 0, proxy->image->drawable.width, proxy->image->drawable.height};
++            BoxRec box = {0, 0, rect.width, rect.height};
++            CreateCensorImage(NullClient, proxy->gc, &proxy->image->drawable,
++                              &box, &rect, UACE_CAPTURE_MASK_COLOR, 0xfffd0000);
++        }
++    } else if (source && (proxy->desktop || proxy->dirty || proxy->masked || damage)) {
++        int width = min(source->drawable.width, proxy->image->drawable.width);
++        int height = min(source->drawable.height, proxy->image->drawable.height);
++        ValidateGC(&proxy->image->drawable, proxy->gc);
++        if (damage && source == proxy->source && !proxy->dirty && !proxy->masked) {
++            BoxPtr boxes = RegionRects(damage);
++            for (int i = 0; i < RegionNumRects(damage); ++i) {
++                int x = max(0, boxes[i].x1), y = max(0, boxes[i].y1);
++                int right = min(width, boxes[i].x2), bottom = min(height, boxes[i].y2);
++                if (x < right && y < bottom)
++                    (*proxy->gc->ops->CopyArea)(&source->drawable, &proxy->image->drawable,
++                                              proxy->gc, x, y, right - x, bottom - y, x, y);
++            }
++        } else {
++            (*proxy->gc->ops->CopyArea)(&source->drawable, &proxy->image->drawable,
++                                      proxy->gc, 0, 0, width, height, 0, 0);
++        }
++    }
++    if (proxy->masked != masked) {
++        CARD32 pixel;
++        /* Complete the transition before replying to a protection request;
++         * existing GLX/DRI3 handles can read this buffer without another X request. */
++        (*proxy->image->drawable.pScreen->GetImage)(&proxy->image->drawable,
++                                                   0, 0, 1, 1, ZPixmap, ~0UL, (char *)&pixel);
++    }
++    proxy->masked = masked;
++    proxy->dirty = FALSE;
++}
++
++static void
++UaceUpdateCaptureProxies(void)
++{
++    UaceCaptureProxyRec *proxy, *next;
++    xorg_list_for_each_entry_safe(proxy, next, &uaceCaptureProxies, list) {
++        WindowPtr window;
++        PixmapPtr source = NULL;
++        if (dixLookupWindow(&window, proxy->window, serverClient, DixReadAccess) == Success)
++            source = (*window->drawable.pScreen->GetWindowPixmap)(window);
++        /* Keep live desktop handles when the compositor replaces its backing pixmap. */
++        if (proxy->desktop && source && source != proxy->source &&
++            source->drawable.width == proxy->image->drawable.width &&
++            source->drawable.height == proxy->image->drawable.height) {
++            DamageUnregister(proxy->damage);
++            source->refcnt++;
++            UaceReleaseCapturePixmap(&proxy->source);
++            proxy->source = source;
++            proxy->dirty = TRUE;
++            DamageRegister(&source->drawable, proxy->damage);
++        }
++        UaceUpdateCaptureProxy(proxy, NULL);
++        if (source != proxy->source)
++            FreeResource(proxy->resource, RT_NONE);
++    }
++}
++
++static void
++UaceCaptureProxyDamage(DamagePtr damage, RegionPtr region, void *closure)
++{
++    UaceCaptureProxyRec *proxy = closure;
++    if (!proxy->desktop || !uaceCaptureActive)
++        UaceUpdateCaptureProxy(proxy, region);
++}
++
++static int
++UaceDeleteCaptureProxy(void *value, XID id)
++{
++    UaceCaptureProxyRec *proxy = value;
++    xorg_list_del(&proxy->list);
++    if (proxy->damage) {
++        DamageUnregister(proxy->damage);
++        DamageDestroy(proxy->damage);
++    }
++    if (proxy->desktop) {
++        uaceCaptureResources[proxy->client->index]--;
++        uaceCaptureDesktopProxies--;
++        UaceUpdateCaptureConsumer(proxy->client);
++        UaceNotifyCaptureState();
++    }
++    FreeScratchGC(proxy->gc);
++    UaceReleaseCapturePixmap(&proxy->source);
++    UaceReleaseCapturePixmap(&proxy->image);
++    free(proxy);
++    return Success;
++}
++
++PixmapPtr
++UaceNameCapturePixmap(ClientPtr client, WindowPtr window, PixmapPtr source)
++{
++    ScreenPtr screen = source->drawable.pScreen;
++    UaceCaptureProxyRec *proxy;
++    if (UaceCaptureIsCompositor(client, screen))
++        return source;
++    UaceUpdateCaptureProxies();
++    xorg_list_for_each_entry(proxy, &uaceCaptureProxies, list) {
++        if (proxy->client == client && proxy->window == window->drawable.id && proxy->source == source)
++            return proxy->image;
++    }
++    if (!uaceCaptureProxyType || uaceCaptureProxyGeneration != serverGeneration) {
++        uaceCaptureProxyType = CreateNewResourceType(UaceDeleteCaptureProxy, "capture pixmap");
++        if (!uaceCaptureProxyType)
++            return NULL;
++        uaceCaptureProxyGeneration = serverGeneration;
++    }
++    proxy = calloc(1, sizeof(*proxy));
++    if (!proxy)
++        return NULL;
++    proxy->image = (*screen->CreatePixmap)(screen, source->drawable.width,
++                                           source->drawable.height, source->drawable.depth,
++                                           CREATE_PIXMAP_USAGE_SHARED);
++    proxy->gc = GetScratchGC(source->drawable.depth, screen);
++    if (!proxy->image || !proxy->gc) {
++        UaceReleaseCapturePixmap(&proxy->image);
++        if (proxy->gc)
++            FreeScratchGC(proxy->gc);
++        free(proxy);
++        return NULL;
++    }
++    proxy->source = source;
++    source->refcnt++;
++    proxy->window = window->drawable.id;
++    proxy->client = client;
++    proxy->resource = FakeClientID(client->index);
++    proxy->image->drawable.id = proxy->resource;
++    proxy->dirty = TRUE;
++    proxy->desktop = UaceDesktopSource(client, &window->drawable);
++    if (proxy->desktop) {
++        uaceCaptureResources[client->index]++;
++        uaceCaptureDesktopProxies++;
++        UaceUpdateCaptureConsumer(client);
++        UaceNotifyCaptureState();
++    }
++    xorg_list_append(&proxy->list, &uaceCaptureProxies);
++    proxy->damage = DamageCreate(UaceCaptureProxyDamage, NULL, DamageReportRawRegion,
++                                TRUE, screen, proxy);
++    if (!proxy->damage) {
++        UaceDeleteCaptureProxy(proxy, proxy->resource);
++        return NULL;
++    }
++    DamageSetReportAfterOp(proxy->damage, TRUE);
++    DamageRegister(&source->drawable, proxy->damage);
++    /* Keep the live view while GLX/DRI3 consumers hold its buffer after freeing
++     * their naming XID. Coalesce aliases and retire old views on resize/close. */
++    /* AddResource calls UaceDeleteCaptureProxy if allocation fails. */
++    if (!AddResource(proxy->resource, uaceCaptureProxyType, proxy))
++        return NULL;
++    UaceUpdateCaptureProxy(proxy, NULL);
++    return proxy->image;
++}
++
++DrawablePtr
++UaceDri2CaptureDrawable(ClientPtr client, DrawablePtr source)
++{
++    ScreenPtr screen = source->pScreen;
++    if (UaceCaptureIsCompositor(client, screen) || source->type != DRAWABLE_WINDOW ||
++        CLIENT_ID(source->id) == client->index)
++        return source;
++    ClientPtr owner = clients[CLIENT_ID(source->id)];
++    /* An application's GLX and toolkit connections can belong to the same process. */
++    if (owner && owner->clientIds && client->clientIds && client->clientIds->pid > 0 &&
++        owner->clientIds->pid == client->clientIds->pid)
++        return source;
++    if (!uaceCaptureClient)
++        return NULL;
++    PixmapPtr image = UaceNameCapturePixmap(client, (WindowPtr)source,
++                                           (*screen->GetWindowPixmap)((WindowPtr)source));
++    return image ? &image->drawable : NULL;
++}
++
++Window
++UaceCaptureProxyWindow(DrawablePtr source)
++{
++    UaceCaptureProxyRec *proxy;
++    xorg_list_for_each_entry(proxy, &uaceCaptureProxies, list) {
++        if (source == &proxy->image->drawable)
++            return proxy->window;
++    }
++    return None;
++}
++
++PixmapPtr
++UaceExportCapturePixmap(ClientPtr client, PixmapPtr source)
++{
++    if (UaceDesktopSource(client, &source->drawable))
++        return UaceNameCapturePixmap(client, source->drawable.pScreen->root, source);
++    return (PixmapPtr)UaceCaptureDrawable(client, &source->drawable);
++}
++
++Bool
++UaceWaitForCapture(ClientPtr client, DrawablePtr source)
++{
++    ScreenPtr screen = source->pScreen;
++    if (!UaceDesktopSource(client, source))
++        return FALSE;
++    uaceCaptureRequests[client->index] = TRUE;
++    UaceUpdateCaptureConsumer(client);
++    /* SProc has already swapped the request. A server grab also prevents KWin
++     * from publishing, so those clients must retain the gray fallback. */
++    if (!uaceCaptureClient || client->swapped || grabState != GrabNone ||
++        !uaceCaptureActive || uaceWaitExpired[client->index])
++        return FALSE;
++    if (uaceCaptureReady && uaceCapturePixmap && uaceCapturePixmap->drawable.width == screen->width &&
++        uaceCapturePixmap->drawable.height == screen->height)
++        return FALSE;
++    uaceWaitTimers[client->index] = TimerSet(NULL, 0, UACE_CAPTURE_WAIT_TIMEOUT_MS,
++                                           UaceExpireCapture, client);
++    if (!uaceWaitTimers[client->index] || !ClientSleep(client, UaceWakeCapture, NULL)) {
++        TimerFree(uaceWaitTimers[client->index]);
++        uaceWaitTimers[client->index] = NULL;
++        return FALSE;
++    }
++    ResetCurrentRequest(client);
++    client->sequence--;
++    return TRUE;
++}
++
+ CallbackListPtr ServerGrabCallback = NULL;
+ HWEventQueuePtr checkForInput[2];
+ int connBlockScreenStart;
+@@ -552,6 +1207,13 @@ Dispatch(void)
+                         currentClient = NULL;
+                     }
+                 }
++                /* A one-shot read needs a frame only until this request finishes.
++                 * SHM segments and exported desktop pixmaps retain their own interest. */
++                if (uaceCaptureRequests[client->index] && !ClientIsAsleep(client)) {
++                    uaceWaitExpired[client->index] = FALSE;
++                    uaceCaptureRequests[client->index] = FALSE;
++                    UaceUpdateCaptureConsumer(client);
++                }
+                 if (!SmartScheduleSignalEnable)
+                     SmartScheduleTime = GetTimeInMillis();
+ 
+@@ -1786,9 +2448,25 @@ ProcCopyArea(ClientPtr client)
+     else
+         pSrc = pDst;
+ 
+-    pRgn = (*pGC->ops->CopyArea) (pSrc, pDst, pGC, stuff->srcX, stuff->srcY,
++    DrawablePtr captureSource = pSrc;
++    /* In-place copies are application drawing, so keep their original source. */
++    if (pSrc != pDst) {
++        if (UaceWaitForCapture(client, pSrc))
++            return Success;
++        captureSource = UaceCaptureDrawable(client, pSrc);
++        if (!captureSource)
++            return BadAlloc;
++    }
++    int border = captureSource != pSrc && pSrc->type == DRAWABLE_WINDOW ? wBorderWidth((WindowPtr)pSrc) : 0;
++    pRgn = (*pGC->ops->CopyArea) (captureSource, pDst, pGC, stuff->srcX + border, stuff->srcY + border,
                                    stuff->width, stuff->height,
                                    stuff->dstX, stuff->dstY);
 +
 +    // When the source and destination are different, it is usually a screenshot tools
-+    if (clients[CLIENT_ID(pSrc->id)] != clients[CLIENT_ID(pDst->id)]) {
++    if (captureSource == pSrc && clients[CLIENT_ID(pSrc->id)] != clients[CLIENT_ID(pDst->id)]) {
 +        UaceCensorImage(client, pSrc, pDst, stuff->srcX, stuff->srcY, stuff->width, stuff->height);
 +    }
 +
      if (pGC->graphicsExposures) {
          SendGraphicsExpose(client, pRgn, stuff->dstDrawable, X_CopyArea, 0);
          if (pRgn)
-@@ -2134,6 +2156,481 @@ ProcPutImage(ClientPtr client)
+@@ -1832,9 +2510,19 @@ ProcCopyPlane(ClientPtr client)
+         return BadValue;
+     }
+ 
++    DrawablePtr captureSource = psrcDraw;
++    /* In-place copies are application drawing, so keep their original source. */
++    if (psrcDraw != pdstDraw) {
++        if (UaceWaitForCapture(client, psrcDraw))
++            return Success;
++        captureSource = UaceCaptureDrawable(client, psrcDraw);
++        if (!captureSource)
++            return BadAlloc;
++    }
++    int border = captureSource != psrcDraw && psrcDraw->type == DRAWABLE_WINDOW ? wBorderWidth((WindowPtr)psrcDraw) : 0;
+     pRgn =
+-        (*pGC->ops->CopyPlane) (psrcDraw, pdstDraw, pGC, stuff->srcX,
+-                                stuff->srcY, stuff->width, stuff->height,
++        (*pGC->ops->CopyPlane) (captureSource, pdstDraw, pGC, stuff->srcX + border,
++                                stuff->srcY + border, stuff->width, stuff->height,
+                                 stuff->dstX, stuff->dstY, stuff->bitPlane);
+     if (pGC->graphicsExposures) {
+         SendGraphicsExpose(client, pRgn, stuff->dstDrawable, X_CopyPlane, 0);
+@@ -2134,6 +2822,225 @@ ProcPutImage(ClientPtr client)
      return Success;
  }
  
@@ -177,23 +929,19 @@ Index: xorg-server/dix/dispatch.c
 +    }
 +    protectedWindowList[n] = window;
 +    protectedWindowCount++;
++    UaceInvalidateCapture();
 +}
 +
 +void RemoveProtectedWindow(Window window)
 +{
 +    for (int i = 0; i < protectedWindowCount; i++) {
 +        if (protectedWindowList[i] == window) {
-+            // When protection is removed, the protected area disappears immediately. Cache the window geometry in advance so that XSHM recording can still censor the region using its original geometry for a while after the window is destroyed
-+            WindowPtr pWin;
-+            if (Success == dixLookupWindow(&pWin, window, serverClient, DixReadAccess)) {
-+                UaceCacheWindowGeometry(pWin);
-+            }
-+
-+            for (int j = i; j < protectedWindowCount; j++) {
++            for (int j = i; j + 1 < protectedWindowCount; j++) {
 +                protectedWindowList[j] = protectedWindowList[j + 1];
 +            }
 +            protectedWindowList[protectedWindowCount - 1] = 0;
 +            protectedWindowCount--;
++            UaceInvalidateCapture();
 +            return;
 +        }
 +    }
@@ -210,11 +958,6 @@ Index: xorg-server/dix/dispatch.c
 +    /* Intersect with the capture region: skip if entirely outside it; clip to the region when overlapping before drawing */
 +    if (rect->x >= imageBox->x2 || rect->y >= imageBox->y2
 +        || rect->x + rect->width <= imageBox->x1 || rect->y + rect->height <= imageBox->y1) {
-+        LogMessageVerb(X_INFO, 0,
-+                       "CreateCensorImage: skip rect [%d,%d %dx%d] outside capture box [%d,%d %dx%d]\n",
-+                       rect->x, rect->y, rect->width, rect->height,
-+                       imageBox->x1, imageBox->y1,
-+                       imageBox->x2 - imageBox->x1, imageBox->y2 - imageBox->y1);
 +        return 0;
 +    }
 +    /* Anchor the lock icon at the absolute midpoint of the whole region computed
@@ -223,8 +966,9 @@ Index: xorg-server/dix/dispatch.c
 +     * truncated icon, producing a vertical stack of nicked lock icons. Anchoring
 +     * at the original position makes each slice render only its pixel rows of the
 +     * same icon. */
-+    int censorMidX = rect->x + rect->width / 2;
-+    int censorMidY = rect->y + rect->height / 2.5;
++    const int size = min(128, max(1, (min(rect->width, rect->height) + 1) / 2));
++    const int x = rect->x + (rect->width - size) / 2 - imageBox->x1;
++    const int y = rect->y + (rect->height - size) / 2 - imageBox->y1;
 +    if (rect->x < imageBox->x1) {
 +        rect->width -= imageBox->x1 - rect->x;
 +        rect->x = imageBox->x1;
@@ -247,215 +991,47 @@ Index: xorg-server/dix/dispatch.c
 +    rect->x -= imageBox->x1;
 +    rect->y -= imageBox->y1;
 +
-+    Bool failed = 0;
 +    ChangeGCVal gcvalue[3];
-+
-+    int lineWidth = 8;
-+    int lockLineLength = lineWidth * 2;
-+
-+    int upRectWidth = 52;
-+    int upRectHeight = 46;
-+
-+    int downRectWidth = 84;
-+    int downRectHeight = 64;
-+
-+    xPoint midPoint;
-+    midPoint.x = censorMidX - imageBox->x1;
-+    midPoint.y = censorMidY - imageBox->y1;
-+
-+    DDXPointPtr pointsBg = NULL;
-+    pointsBg = malloc(2 * sizeof(xPoint));
-+    if (!pointsBg) {
-+        failed = 1;
-+        goto failsafe;
-+    }
-+
-+    pointsBg[0].x = rect->x;
-+    pointsBg[0].y = rect->y + rect->height / 2;
-+
-+    pointsBg[1].x = rect->x + rect->width;
-+    pointsBg[1].y = rect->y + rect->height / 2;
-+
 +    gcvalue[0].val = bgPixel;
-+    gcvalue[1].val = rect->height;
-+
-+    ChangeGC(client, pGC, GCForeground | GCLineWidth, gcvalue);
++    ChangeGC(client, pGC, GCForeground, gcvalue);
 +    ValidateGC(pDraw, pGC);
-+    (*pGC->ops->Polylines) (pDraw, pGC, 0, 2, pointsBg);
++    (*pGC->ops->PolyFillRect)(pDraw, pGC, 1, rect);
 +
-+    xArc *lockArc = NULL;
-+    lockArc = malloc(6 * sizeof(xArc));
-+    if (lockArc == NULL) {
-+        failed = 1;
-+        goto failsafe;
++    /* Match the geometry of KWin's 128x128 icon-lock.svg. */
++    xArc arcs[] = {
++        {42, 19, 44, 44, 0, 180 * 64},
++        {26, 53, 18, 18, 90 * 64, 90 * 64},
++        {84, 53, 18, 18, 0, 90 * 64},
++        {26, 91, 18, 18, 180 * 64, 90 * 64},
++        {84, 91, 18, 18, 270 * 64, 90 * 64},
++        {60, 69, 8, 8, 0, 360 * 64}
++    };
++    xSegment segments[] = {
++        {42, 41, 42, 52}, {86, 41, 86, 52},
++        {35, 53, 93, 53}, {26, 62, 26, 100},
++        {35, 109, 93, 109}, {102, 62, 102, 100},
++        {64, 80, 64, 88}
++    };
++    for (unsigned i = 0; i < ARRAY_SIZE(arcs); ++i) {
++        arcs[i].x = x + arcs[i].x * size / 128;
++        arcs[i].y = y + arcs[i].y * size / 128;
++        arcs[i].width = max(1, arcs[i].width * size / 128);
++        arcs[i].height = max(1, arcs[i].height * size / 128);
 +    }
-+
-+    lockArc[0].x = midPoint.x - upRectWidth / 2;
-+    lockArc[0].y = midPoint.y - upRectHeight / 2 - lockLineLength;
-+    lockArc[0].width = upRectWidth;
-+    lockArc[0].height = upRectHeight;
-+    lockArc[0].angle1 = 180 * 64;
-+    lockArc[0].angle2 = -180 * 64;
-+
-+    lockArc[1].x = midPoint.x - downRectWidth / 2 - lineWidth;
-+    lockArc[1].y = midPoint.y;
-+    lockArc[1].width = lineWidth * 2;
-+    lockArc[1].height = lineWidth * 2;
-+    lockArc[1].angle1 = 90 * 64;
-+    lockArc[1].angle2 = 90 * 64;
-+
-+    lockArc[2].x = midPoint.x + downRectWidth / 2 - lineWidth;
-+    lockArc[2].y = midPoint.y;
-+    lockArc[2].width = lineWidth * 2;
-+    lockArc[2].height = lineWidth * 2;
-+    lockArc[2].angle1 = 0 * 64;
-+    lockArc[2].angle2 = 90 * 64;
-+
-+    lockArc[3].x = midPoint.x - downRectWidth / 2 - lineWidth;
-+    lockArc[3].y = midPoint.y + downRectHeight;
-+    lockArc[3].width = lineWidth * 2;
-+    lockArc[3].height = lineWidth * 2;
-+    lockArc[3].angle1 = -180 * 64;
-+    lockArc[3].angle2 = 90 * 64;
-+
-+    lockArc[4].x = midPoint.x + downRectWidth / 2 - lineWidth;
-+    lockArc[4].y = midPoint.y + downRectHeight;
-+    lockArc[4].width = lineWidth * 2;
-+    lockArc[4].height = lineWidth * 2;
-+    lockArc[4].angle1 = -90 * 64;
-+    lockArc[4].angle2 = 90 * 64;
-+
-+    lockArc[5].x = midPoint.x - lineWidth / 2;
-+    lockArc[5].y = midPoint.y + lineWidth * 3;
-+    lockArc[5].width = lineWidth;
-+    lockArc[5].height = lineWidth;
-+    lockArc[5].angle1 = -360 * 64;
-+    lockArc[5].angle2 = 360 * 64;
-+
++    for (unsigned i = 0; i < ARRAY_SIZE(segments); ++i) {
++        segments[i].x1 = x + segments[i].x1 * size / 128;
++        segments[i].y1 = y + segments[i].y1 * size / 128;
++        segments[i].x2 = x + segments[i].x2 * size / 128;
++        segments[i].y2 = y + segments[i].y2 * size / 128;
++    }
 +    gcvalue[0].val = lockPixel;
-+    gcvalue[1].val = lineWidth;
-+
-+    ChangeGC(client, pGC, GCForeground | GCLineWidth, gcvalue);
++    gcvalue[1].val = max(1, size / 16);
++    gcvalue[2].val = CapRound;
++    ChangeGC(client, pGC, GCForeground | GCLineWidth | GCCapStyle, gcvalue);
 +    ValidateGC(pDraw, pGC);
-+    (*pGC->ops->PolyArc) (pDraw, pGC, 6, lockArc);
-+
-+    DDXPointPtr pointsLeftLockLine = NULL;
-+    pointsLeftLockLine = malloc(2 * sizeof(xPoint));
-+    if (pointsLeftLockLine == NULL) {
-+        failed = 1;
-+        goto failsafe;
-+    }
-+
-+    pointsLeftLockLine[0].x = lockArc[0].x;
-+    pointsLeftLockLine[0].y = lockArc[0].y + upRectHeight / 2;
-+
-+    pointsLeftLockLine[1].x = lockArc[0].x;
-+    pointsLeftLockLine[1].y = lockArc[0].y + upRectHeight / 2 + lockLineLength;
-+
-+    (*pGC->ops->Polylines) (pDraw, pGC, 0, 2, pointsLeftLockLine);
-+
-+    DDXPointPtr pointsRightLockLine = NULL;
-+    pointsRightLockLine = malloc(2 * sizeof(xPoint));
-+    if (!pointsRightLockLine) {
-+        failed = 1;
-+        goto failsafe;
-+    }
-+
-+    pointsRightLockLine[0].x = lockArc[0].x + upRectWidth;
-+    pointsRightLockLine[0].y = lockArc[0].y + upRectHeight / 2;
-+
-+    pointsRightLockLine[1].x = lockArc[0].x + upRectWidth;
-+    pointsRightLockLine[1].y = lockArc[0].y + upRectHeight / 2 + lockLineLength;
-+
-+    (*pGC->ops->Polylines) (pDraw, pGC, 0, 2, pointsRightLockLine);
-+
-+    DDXPointPtr pointsMidLockLine = NULL;
-+    pointsMidLockLine = malloc(2 * sizeof(xPoint));
-+    if (!pointsMidLockLine) {
-+        failed = 1;
-+        goto failsafe;
-+    }
-+
-+    pointsMidLockLine[0].x = midPoint.x;
-+    pointsMidLockLine[0].y = lockArc[5].y + lineWidth;
-+
-+    pointsMidLockLine[1].x = midPoint.x;
-+    pointsMidLockLine[1].y = lockArc[5].y + lineWidth * 3;
-+
-+    (*pGC->ops->Polylines) (pDraw, pGC, 0, 2, pointsMidLockLine);
-+
-+    DDXPointPtr pointsDownRecTopLine = NULL;
-+    pointsDownRecTopLine = malloc(2 * sizeof(xPoint));
-+    if (!pointsDownRecTopLine) {
-+        failed = 1;
-+        goto failsafe;
-+    }
-+
-+    pointsDownRecTopLine[0].x = lockArc[1].x + lineWidth;
-+    pointsDownRecTopLine[0].y = lockArc[1].y;
-+
-+    pointsDownRecTopLine[1].x = lockArc[2].x + lineWidth;
-+    pointsDownRecTopLine[1].y = lockArc[2].y;
-+
-+    (*pGC->ops->Polylines) (pDraw, pGC, 0, 2, pointsDownRecTopLine);
-+
-+    DDXPointPtr pointsDownRecLeftLine = NULL;
-+    pointsDownRecLeftLine = malloc(2 * sizeof(xPoint));
-+    if (!pointsDownRecLeftLine) {
-+        failed = 1;
-+        goto failsafe;
-+    }
-+
-+    pointsDownRecLeftLine[0].x = lockArc[1].x;
-+    pointsDownRecLeftLine[0].y = lockArc[1].y + lineWidth;
-+
-+    pointsDownRecLeftLine[1].x = lockArc[3].x;
-+    pointsDownRecLeftLine[1].y = lockArc[3].y + lineWidth;
-+
-+    (*pGC->ops->Polylines) (pDraw, pGC, 0, 2, pointsDownRecLeftLine);
-+
-+    DDXPointPtr pointsDownRecBottomLine = NULL;
-+    pointsDownRecBottomLine = malloc(2 * sizeof(xPoint));
-+    if (!pointsDownRecBottomLine) {
-+        failed = 1;
-+        goto failsafe;
-+    }
-+
-+    pointsDownRecBottomLine[0].x = lockArc[3].x + lineWidth;
-+    pointsDownRecBottomLine[0].y = lockArc[3].y + lineWidth * 2;
-+
-+    pointsDownRecBottomLine[1].x = lockArc[4].x + lineWidth;
-+    pointsDownRecBottomLine[1].y = lockArc[4].y + lineWidth * 2;
-+
-+    (*pGC->ops->Polylines) (pDraw, pGC, 0, 2, pointsDownRecBottomLine);
-+
-+    DDXPointPtr pointsDownRecRightLine = NULL;
-+    pointsDownRecRightLine = malloc(2 * sizeof(xPoint));
-+    if (!pointsDownRecRightLine) {
-+        failed = 1;
-+        goto failsafe;
-+    }
-+
-+    pointsDownRecRightLine[0].x = lockArc[2].x + lineWidth * 2;
-+    pointsDownRecRightLine[0].y = lockArc[2].y + lineWidth;
-+
-+    pointsDownRecRightLine[1].x = lockArc[4].x + lineWidth * 2;
-+    pointsDownRecRightLine[1].y = lockArc[4].y + lineWidth;
-+
-+    (*pGC->ops->Polylines) (pDraw, pGC, 0, 2, pointsDownRecRightLine);
-+
-+failsafe:
-+    free(pointsBg);
-+    free(lockArc);
-+    free(pointsLeftLockLine);
-+    free(pointsRightLockLine);
-+    free(pointsMidLockLine);
-+    free(pointsDownRecTopLine);
-+    free(pointsDownRecLeftLine);
-+    free(pointsDownRecBottomLine);
-+    free(pointsDownRecRightLine);
-+
-+    return failed;
++    (*pGC->ops->PolyArc)(pDraw, pGC, ARRAY_SIZE(arcs), arcs);
++    (*pGC->ops->PolySegment)(pDraw, pGC, ARRAY_SIZE(segments), segments);
++    return 0;
 +}
 +
 +#define WM_STATE_ATOM_NAME "WM_STATE"
@@ -491,25 +1067,14 @@ Index: xorg-server/dix/dispatch.c
 +                DrawablePtr pDst,
 +                int x, int y, int w, int h)
 +{
-+    RegionRec imageRegion;
++    if (uaceCaptureClient)
++        return;
 +    BoxRec imageBox;
 +    imageBox.x1 = pSrc->x + x;
 +    imageBox.y1 = pSrc->y + y;
 +    imageBox.x2 = pSrc->x + x + w;
 +    imageBox.y2 = pSrc->y + y + h;
-+    RegionInit(&imageRegion, &imageBox, 1);
 +    GCPtr pScratchGC = GetScratchGC(pSrc->depth, pSrc->pScreen);
-+
-+    // The main loop cannot reach windows that have been unprotected or destroyed; always censor against the cached geometry
-+    UaceDeletedWindowCacheRec *cache;
-+    xorg_list_for_each_entry(cache, &uaceDeletedCache, list) {
-+        xRectangle protectedRect;
-+        protectedRect.x = cache->x;
-+        protectedRect.y = cache->y;
-+        protectedRect.width = cache->width;
-+        protectedRect.height = cache->height;
-+        CreateCensorImage(client, pScratchGC, pDst, &imageBox, &protectedRect, bgPixel, lockPixel);
-+    }
 +
 +    for (int i = 0; i < protectedWindowCount; i++) {
 +        if (protectedWindowList[i]) {
@@ -535,76 +1100,7 @@ Index: xorg-server/dix/dispatch.c
 +            }
 +        }
 +    }
-+    RegionUninit(&imageRegion);
 +    FreeScratchGC(pScratchGC);
-+}
-+
-+/* Check whether the window is protected */
-+Bool UaceIsProtectedWindow(WindowPtr pWin)
-+{
-+    if (!pWin) {
-+        return FALSE;
-+    }
-+
-+    for (int i = 0; i < protectedWindowCount; i++) {
-+        if (protectedWindowList[i] == pWin->drawable.id) {
-+            return TRUE;
-+        }
-+    }
-+
-+    return FALSE;
-+}
-+
-+/* Timer callback: clean up the cache */
-+static OsTimerPtr uaceProtectedRegionTimer = NULL;
-+static CARD32 UaceProtectedRegionEraseTimerCb(OsTimerPtr timer, CARD32 now, void *arg)
-+{
-+    UaceDeletedWindowCacheRec *item, *tmp;
-+    xorg_list_for_each_entry_safe(item, tmp, &uaceDeletedCache, list) {
-+        xorg_list_del(&item->list);
-+        free(item);
-+    }
-+
-+    uaceProtectedRegionTimer = NULL;
-+    TimerFree(timer);
-+    return 0;
-+}
-+
-+/* Cache the window geometry and start a timer to clean it up, so that XSHM can censor using the original geometry when the window is destroyed or hidden and can no longer be looked up */
-+void UaceCacheWindowGeometry(WindowPtr pWin)
-+{
-+    if (!pWin || !pWin->drawable.pScreen) {
-+        return;
-+    }
-+
-+    /* Deduplicate: found indicates the window already exists in the cache and its geometry was updated, avoiding redundant cached protected regions when both UnmapWindow and RemoveProtectedWindow cache the same window */
-+    Bool found = FALSE;
-+    UaceDeletedWindowCacheRec *item;
-+    xorg_list_for_each_entry(item, &uaceDeletedCache, list) {
-+        if (item->id == pWin->drawable.id) {
-+            item->x = pWin->drawable.x;
-+            item->y = pWin->drawable.y;
-+            item->width = pWin->drawable.width;
-+            item->height = pWin->drawable.height;
-+            found = TRUE;
-+            break;
-+        }
-+    }
-+
-+    if (!found) {
-+        UaceDeletedWindowCacheRec *rec = malloc(sizeof(*rec));
-+        if (!rec) {
-+            return;
-+        }
-+        rec->id = pWin->drawable.id;
-+        rec->x = pWin->drawable.x;
-+        rec->y = pWin->drawable.y;
-+        rec->width = pWin->drawable.width;
-+        rec->height = pWin->drawable.height;
-+        xorg_list_append(&rec->list, &uaceDeletedCache);
-+    }
-+
-+    uaceProtectedRegionTimer = TimerSet(uaceProtectedRegionTimer, 0, 500, UaceProtectedRegionEraseTimerCb, NULL);
 +}
 +
 +/**
@@ -637,31 +1133,50 @@ Index: xorg-server/dix/dispatch.c
  static int
  DoGetImage(ClientPtr client, int format, Drawable drawable,
             int x, int y, int width, int height,
-@@ -2163,6 +2660,7 @@ DoGetImage(ClientPtr client, int format,
+@@ -2163,6 +3070,13 @@ DoGetImage(ClientPtr client, int format, Drawable drawable,
  
      relx = x;
      rely = y;
 +    Bool isWindowManager = IsClientWindowManager(client, pDraw->pScreen);
++    if (UaceWaitForCapture(client, pDraw))
++        return Success;
++    DrawablePtr captureSource = UaceCaptureDrawable(client, pDraw);
++    if (!captureSource)
++        return BadAlloc;
++    int captureBorder = captureSource != pDraw && pDraw->type == DRAWABLE_WINDOW ? wBorderWidth((WindowPtr)pDraw) : 0;
  
      if (pDraw->type == DRAWABLE_WINDOW) {
          WindowPtr pWin = (WindowPtr) pDraw;
-@@ -2283,16 +2781,21 @@ DoGetImage(ClientPtr client, int format,
-                                          width,
-                                          nlines,
-                                          format, planemask, (void *) pBuf);
+@@ -2277,22 +3191,27 @@ DoGetImage(ClientPtr client, int format, Drawable drawable,
+         linesDone = 0;
+         while (height - linesDone > 0) {
+             nlines = min(linesPerBuf, height - linesDone);
+-            (*pDraw->pScreen->GetImage) (pDraw,
+-                                         x,
+-                                         y + linesDone,
+-                                         width,
+-                                         nlines,
+-                                         format, planemask, (void *) pBuf);
 -            if (pVisibleRegion)
-+            if (pVisibleRegion) {
++            (*pDraw->pScreen->GetImage) (captureSource,
++                                        x + captureBorder,
++                                        y + linesDone + captureBorder,
++                                        width,
++                                        nlines,
++                                        format, planemask, (void *) pBuf);
++            if (pVisibleRegion && captureSource == pDraw)
                  XaceCensorImage(client, pVisibleRegion, widthBytesLine,
                                  pDraw, x, y + linesDone, width,
                                  nlines, format, pBuf);
-+            }
  
              /* Note that this is NOT a call to WriteSwappedDataToClient,
-                as we do NOT byte swap */
+-               as we do NOT byte swap */
++                as we do NOT byte swap */
              ReformatImage(pBuf, (int) (nlines * widthBytesLine),
-                           BitsPerPixel(pDraw->depth), ClientOrder(client));
--
-+            if (!isWindowManager) {
+-                          BitsPerPixel(pDraw->depth), ClientOrder(client));
++                        BitsPerPixel(pDraw->depth), ClientOrder(client));
+ 
++            if (!isWindowManager && captureSource == pDraw) {
 +                PixmapPtr pPix = GetScratchPixmapHeader(pDraw->pScreen, width, nlines, pDraw->depth, pDraw->bitsPerPixel, widthBytesLine, (void *) pBuf);
 +                UaceCensorImage(client, pDraw, &pPix->drawable, x, y + linesDone, width, nlines);
 +                FreeScratchPixmapHeader(pPix);
@@ -669,77 +1184,474 @@ Index: xorg-server/dix/dispatch.c
              WriteToClient(client, (int) (nlines * widthBytesLine), pBuf);
              linesDone += nlines;
          }
-Index: xorg-server/dix/dispatch.h
-===================================================================
---- xorg-server.orig/dix/dispatch.h
-+++ xorg-server/dix/dispatch.h
-@@ -142,4 +142,12 @@ int ProcUninstallColormap(ClientPtr /* c
+@@ -2304,13 +3223,13 @@ DoGetImage(ClientPtr client, int format, Drawable drawable,
+                 linesDone = 0;
+                 while (height - linesDone > 0) {
+                     nlines = min(linesPerBuf, height - linesDone);
+-                    (*pDraw->pScreen->GetImage) (pDraw,
+-                                                 x,
+-                                                 y + linesDone,
++                    (*pDraw->pScreen->GetImage) (captureSource,
++                                                 x + captureBorder,
++                                                 y + linesDone + captureBorder,
+                                                  width,
+                                                  nlines,
+                                                  format, plane, (void *) pBuf);
+-                    if (pVisibleRegion)
++                    if (pVisibleRegion && captureSource == pDraw)
+                         XaceCensorImage(client, pVisibleRegion,
+                                         widthBytesLine,
+                                         pDraw, x, y + linesDone, width,
+diff --git a/dix/dispatch.h b/dix/dispatch.h
+index 939a6b9..a0445d5 100644
+--- a/dix/dispatch.h
++++ b/dix/dispatch.h
+@@ -142,4 +142,20 @@ int ProcUninstallColormap(ClientPtr /* client */ );
  int ProcUnmapSubwindows(ClientPtr /* client */ );
  int ProcUnmapWindow(ClientPtr /* client */ );
  
-+Bool IsClientWindowManager(ClientPtr client , ScreenPtr pScreen );
++Bool IsClientWindowManager(ClientPtr client , ScreenPtr pScreen);
++DrawablePtr UaceDri2CaptureDrawable(ClientPtr client, DrawablePtr source);
++Window UaceCaptureProxyWindow(DrawablePtr source);
++PixmapPtr UaceExportCapturePixmap(ClientPtr client, PixmapPtr source);
++PixmapPtr UaceNameCapturePixmap(ClientPtr client, WindowPtr window, PixmapPtr source);
++Bool UaceWaitForCapture(ClientPtr client, DrawablePtr source);
++Bool UaceCaptureShmResource(ClientPtr client, DrawablePtr source, XID id);
++/* Return source, a desktop snapshot, or a gray substitute, borrowed by the caller.
++ * A substituted pixmap may be replaced by the next capture lookup.
++ * Return NULL if a required safe substitute cannot be provided. */
++DrawablePtr UaceCaptureDrawable(ClientPtr client, DrawablePtr source);
 +void UaceCensorImage(ClientPtr client, DrawablePtr pSrc, DrawablePtr pDst, int x, int y, int w, int h);
-+Bool UaceIsProtectedWindow(WindowPtr pWin);
-+void UaceCacheWindowGeometry(WindowPtr pWin);
 +int CreateCensorImage(ClientPtr client, GCPtr pGC, DrawablePtr pDraw,
 +        const BoxRec *imageBox, xRectangle *rect, unsigned int bgPixel,
 +        unsigned int lockPixel);
 +
  #endif                          /* DISPATCH_H */
-Index: xorg-server/include/window.h
-===================================================================
---- xorg-server.orig/include/window.h
-+++ xorg-server/include/window.h
-@@ -232,4 +232,8 @@ extern _X_EXPORT void PrintWindowTree(vo
+diff --git a/dri3/dri3_request.c b/dri3/dri3_request.c
+index 6871689..9aef65a 100644
+--- a/dri3/dri3_request.c
++++ b/dri3/dri3_request.c
+@@ -21,6 +21,7 @@
+  */
+ 
+ #include "dri3_priv.h"
++#include "../dix/dispatch.h"
+ #include <syncsrv.h>
+ #include <unistd.h>
+ #include <xace.h>
+@@ -249,6 +250,12 @@ proc_dri3_buffer_from_pixmap(ClientPtr client)
+         return rc;
+     }
+ 
++    if (UaceWaitForCapture(client, &pixmap->drawable))
++        return Success;
++    pixmap = UaceExportCapturePixmap(client, pixmap);
++    if (!pixmap)
++        return BadAlloc;
++
+     rep.width = pixmap->drawable.width;
+     rep.height = pixmap->drawable.height;
+     rep.depth = pixmap->drawable.depth;
+@@ -515,6 +522,12 @@ proc_dri3_buffers_from_pixmap(ClientPtr client)
+         return rc;
+     }
+ 
++    if (UaceWaitForCapture(client, &pixmap->drawable))
++        return Success;
++    pixmap = UaceExportCapturePixmap(client, pixmap);
++    if (!pixmap)
++        return BadAlloc;
++
+     num_fds = dri3_fds_from_pixmap(pixmap, fds, strides, offsets, &modifier);
+     if (num_fds == 0)
+         return BadPixmap;
+diff --git a/hw/xfree86/dri2/dri2.c b/hw/xfree86/dri2/dri2.c
+index 3975d40..4c8558c 100644
+--- a/hw/xfree86/dri2/dri2.c
++++ b/hw/xfree86/dri2/dri2.c
+@@ -43,6 +43,7 @@
+ #include "windowstr.h"
+ #include "dixstruct.h"
+ #include "dri2.h"
++#include "../../../dix/dispatch.h"
+ #include "dri2int.h"
+ #include "damage.h"
+ #include "xf86.h"
+@@ -82,6 +83,7 @@ typedef struct _DRI2Screen *DRI2ScreenPtr;
+ typedef struct _DRI2Drawable {
+     DRI2ScreenPtr dri2_screen;
+     DrawablePtr drawable;
++    Bool capturePixmap;
+     struct xorg_list reference_list;
+     int width;
+     int height;
+@@ -243,6 +245,9 @@ DRI2AllocateDrawable(DrawablePtr pDraw)
+ 
+     pPriv->dri2_screen = ds;
+     pPriv->drawable = pDraw;
++    pPriv->capturePixmap = UaceCaptureProxyWindow(pDraw) != None;
++    if (pPriv->capturePixmap)
++        ((PixmapPtr)pDraw)->refcnt++;
+     pPriv->width = pDraw->width;
+     pPriv->height = pDraw->height;
+     pPriv->buffers = NULL;
+@@ -388,6 +393,8 @@ int
+ DRI2CreateDrawable(ClientPtr client, DrawablePtr pDraw, XID id,
+                    DRI2InvalidateProcPtr invalidate, void *priv)
+ {
++    if (UaceCaptureProxyWindow(pDraw) && DRI2GetDrawable(pDraw))
++        return Success;
+     return DRI2CreateDrawable2(client, pDraw, id, invalidate, priv, NULL);
+ }
+ 
+@@ -453,6 +460,8 @@ DRI2DrawableGone(void *p, XID id)
+     dri2WakeAll(CLIENT_SIGNAL_ANY, pPriv, WAKE_MSC);
+     dri2WakeAll(CLIENT_SIGNAL_ANY, pPriv, WAKE_SBC);
+ 
++    if (pPriv->capturePixmap)
++        (*pDraw->pScreen->DestroyPixmap)((PixmapPtr)pDraw);
+     free(pPriv);
+ 
+     return Success;
+@@ -588,9 +597,13 @@ do_get_buffers(DrawablePtr pDraw, int *width, int *height,
+         goto err_out;
+ 
+     for (i = 0; i < count; i++) {
+-        const unsigned attachment = *(attachments++);
++        unsigned attachment = *(attachments++);
+         const unsigned format = (has_format) ? *(attachments++) : 0;
+ 
++        /* A capture pixmap must expose its live image for fake-front requests too. */
++        if (pPriv->capturePixmap && attachment == DRI2BufferFakeFrontLeft)
++            attachment = DRI2BufferFrontLeft;
++
+         if (allocate_or_reuse_buffer(pDraw, ds, pPriv, attachment,
+                                      format, dimensions_match, &buffers[i]))
+             buffers_changed = 1;
+diff --git a/hw/xfree86/dri2/dri2ext.c b/hw/xfree86/dri2/dri2ext.c
+index 4f98639..e888dee 100644
+--- a/hw/xfree86/dri2/dri2ext.c
++++ b/hw/xfree86/dri2/dri2ext.c
+@@ -44,6 +44,7 @@
+ #include "extnsionst.h"
+ #include "xfixes.h"
+ #include "dri2.h"
++#include "../../../dix/dispatch.h"
+ #include "dri2int.h"
+ #include "protocol-versions.h"
+ 
+@@ -52,6 +53,7 @@
+ #include "xf86Extensions.h"
+ 
+ static int DRI2EventBase;
++static void DRI2InvalidateBuffersEvent(DrawablePtr drawable, void *priv, XID id);
+ 
+ 
+ static Bool
+@@ -66,6 +68,23 @@ validDrawable(ClientPtr client, XID drawable, Mask access_mode,
+         return FALSE;
+     }
+ 
++    if (access_mode & (DixAddAccess | DixRemoveAccess | DixReadAccess | DixWriteAccess)) {
++        DrawablePtr original = *pDrawable;
++        *pDrawable = UaceDri2CaptureDrawable(client, original);
++        if (!*pDrawable) {
++            *status = BadAlloc;
++            return FALSE;
++        }
++        if (UaceCaptureProxyWindow(*pDrawable)) {
++            if (UaceWaitForCapture(client, original)) {
++                *status = Success;
++                return FALSE;
++            }
++            *status = DRI2CreateDrawable(client, *pDrawable, (*pDrawable)->id, DRI2InvalidateBuffersEvent, client);
++            if (*status != Success)
++                return FALSE;
++        }
++    }
+     return TRUE;
+ }
+ 
+@@ -164,9 +183,10 @@ static void
+ DRI2InvalidateBuffersEvent(DrawablePtr pDraw, void *priv, XID id)
+ {
+     ClientPtr client = priv;
++    Window window = UaceCaptureProxyWindow(pDraw);
+     xDRI2InvalidateBuffers event = {
+         .type = DRI2EventBase + DRI2_InvalidateBuffers,
+-        .drawable = id
++        .drawable = window ? window : id
+     };
+ 
+     WriteEventsToClient(client, 1, (xEvent *) &event);
+@@ -210,7 +230,8 @@ ProcDRI2DestroyDrawable(ClientPtr client)
+ 
+ static int
+ send_buffers_reply(ClientPtr client, DrawablePtr pDrawable,
+-                   DRI2BufferPtr * buffers, int count, int width, int height)
++                   DRI2BufferPtr * buffers, int count, int width, int height,
++                   const unsigned int *requested, int requestedCount, int stride)
+ {
+     xDRI2GetBuffersReply rep;
+     int skip = 0;
+@@ -251,6 +272,9 @@ send_buffers_reply(ClientPtr client, DrawablePtr pDrawable,
+         }
+ 
+         buffer.attachment = buffers[i]->attachment;
++        if (requested && i < requestedCount && requested[i * stride] == DRI2BufferFakeFrontLeft &&
++            buffer.attachment == DRI2BufferFrontLeft)
++            buffer.attachment = DRI2BufferFakeFrontLeft;
+         buffer.name = buffers[i]->name;
+         buffer.pitch = buffers[i]->pitch;
+         buffer.cpp = buffers[i]->cpp;
+@@ -285,9 +309,8 @@ ProcDRI2GetBuffers(ClientPtr client)
+     attachments = (unsigned int *) &stuff[1];
+     buffers = DRI2GetBuffers(pDrawable, &width, &height,
+                              attachments, stuff->count, &count);
+-
+-    return send_buffers_reply(client, pDrawable, buffers, count, width, height);
+-
++    return send_buffers_reply(client, pDrawable, buffers, count, width, height,
++                               UaceCaptureProxyWindow(pDrawable) ? attachments : NULL, stuff->count, 1);
+ }
+ 
+ static int
+@@ -315,9 +338,9 @@ ProcDRI2GetBuffersWithFormat(ClientPtr client)
+ 
+     attachments = (unsigned int *) &stuff[1];
+     buffers = DRI2GetBuffersWithFormat(pDrawable, &width, &height,
+-                                       attachments, stuff->count, &count);
+-
+-    return send_buffers_reply(client, pDrawable, buffers, count, width, height);
++                             attachments, stuff->count, &count);
++    return send_buffers_reply(client, pDrawable, buffers, count, width, height,
++                               UaceCaptureProxyWindow(pDrawable) ? attachments : NULL, stuff->count, 2);
+ }
+ 
+ static int
+@@ -337,7 +360,14 @@ ProcDRI2CopyRegion(ClientPtr client)
+ 
+     VERIFY_REGION(pRegion, stuff->region, client, DixReadAccess);
+ 
+-    status = DRI2CopyRegion(pDrawable, pRegion, stuff->dest, stuff->src);
++    unsigned int dest = stuff->dest, src = stuff->src;
++    if (UaceCaptureProxyWindow(pDrawable)) {
++        if (dest == DRI2BufferFakeFrontLeft)
++            dest = DRI2BufferFrontLeft;
++        if (src == DRI2BufferFakeFrontLeft)
++            src = DRI2BufferFrontLeft;
++    }
++    status = DRI2CopyRegion(pDrawable, pRegion, dest, src);
+     if (status != Success)
+         return status;
+ 
+diff --git a/include/window.h b/include/window.h
+index 7a22feb..a6aeac0 100644
+--- a/include/window.h
++++ b/include/window.h
+@@ -232,4 +232,7 @@ extern _X_EXPORT void PrintWindowTree(void);
  extern _X_EXPORT void PrintPassiveGrabs(void);
  
  extern _X_EXPORT VisualPtr WindowGetVisual(WindowPtr /*pWin*/);
 +
 +extern _X_EXPORT void SetProtectedWindow(Window window);
 +extern _X_EXPORT void RemoveProtectedWindow(Window window);
-+
  #endif                          /* WINDOW_H */
-Index: xorg-server/dix/window.c
-===================================================================
---- xorg-server.orig/dix/window.c
-+++ xorg-server/dix/window.c
-@@ -113,6 +113,7 @@ Equipment Corporation.
- #include "colormapst.h"
- #include "cursorstr.h"
+diff --git a/render/render.c b/render/render.c
+index 5bc2a20..916cd5f 100644
+--- a/render/render.c
++++ b/render/render.c
+@@ -31,6 +31,7 @@
+ #include "misc.h"
+ #include "os.h"
  #include "dixstruct.h"
-+#include "dispatch.h"
- #include "gcstruct.h"
- #include "servermd.h"
- #include "mivalidate.h"
-@@ -692,6 +693,20 @@ InitRootWindow(WindowPtr pWin)
-     /* We SHOULD check for an error value here XXX */
-     (*pScreen->ChangeWindowAttributes) (pWin, backFlag);
- 
-+#define DISPLAYJACK_MINIMIZED_SECURE_WINDOW_BY_XORG \
-+    "_DISPLAYJACK_MINIMIZED_SECURE_WINDOW_BY_XORG"
-+    static Atom atomSecure = None;
-+
-+    if (atomSecure == None) {
-+        atomSecure = MakeAtom(DISPLAYJACK_MINIMIZED_SECURE_WINDOW_BY_XORG,
-+                strlen(DISPLAYJACK_MINIMIZED_SECURE_WINDOW_BY_XORG), TRUE);
-+    }
-+
-+    int data = 1;
-+    dixChangeWindowProperty(serverClient, pWin,
-+        atomSecure, XA_INTEGER, 8,
-+                                PropModeReplace, 1, &data, TRUE);
-+
-     MapWindow(pWin, serverClient);
++#include "../dix/dispatch.h"
+ #include "resource.h"
+ #include "scrnintstr.h"
+ #include "windowstr.h"
+@@ -664,6 +665,45 @@ PictOpValid(CARD8 op)
+     return FALSE;
  }
  
-@@ -2859,6 +2874,10 @@ UnmapWindow(WindowPtr pWin, Bool fromCon
-         (*pScreen->MarkWindow) (pLayerWin->parent);
-     }
-     pWin->mapped = FALSE;
-+    /* When a protected window is unmapped, the mask disappears before the window. Cache its geometry so XSHM recording can still censor it */
-+    if (UaceIsProtectedWindow(pWin)) {
-+        UaceCacheWindowGeometry(pWin);
++/* Preserve the picture's transform/filter/clip while substituting its read source. */
++static Bool
++UacePrepareCapturePicture(ClientPtr client, PicturePtr picture, PicturePtr destination,
++                          DrawablePtr *original, int *status)
++{
++    DrawablePtr capture;
++    *original = NULL;
++    if (!picture->pDrawable || (destination && picture->pDrawable == destination->pDrawable))
++        return TRUE;
++    if (UaceWaitForCapture(client, picture->pDrawable)) {
++        *status = Success;
++        return FALSE;
 +    }
-     if (wasRealized)
-         UnrealizeTree(pWin, fromConfigure);
-     if (wasViewable && !fromConfigure) {
++    capture = UaceCaptureDrawable(client, picture->pDrawable);
++    if (!capture) {
++        *status = BadAlloc;
++        return FALSE;
++    }
++    if (capture == picture->pDrawable)
++        return TRUE;
++    /* Preparing another picture in this request may replace the cached pixmap. */
++    ((PixmapPtr)capture)->refcnt++;
++    *original = picture->pDrawable;
++    picture->pDrawable = capture;
++    picture->serialNumber = 0;
++    return TRUE;
++}
++
++static void
++UaceRestoreCapturePicture(PicturePtr picture, DrawablePtr original)
++{
++    if (original) {
++        PixmapPtr capture = (PixmapPtr)picture->pDrawable;
++        picture->pDrawable = original;
++        picture->serialNumber = 0;
++        (*capture->drawable.pScreen->DestroyPixmap)(capture);
++    }
++}
++
+ static int
+ ProcRenderComposite(ClientPtr client)
+ {
+@@ -692,6 +732,14 @@ ProcRenderComposite(ClientPtr client)
+                                                                    pDrawable->
+                                                                    pScreen))
+         return BadMatch;
++    DrawablePtr originalSrc, originalMask = NULL;
++    int status;
++    if (!UacePrepareCapturePicture(client, pSrc, pDst, &originalSrc, &status))
++        return status;
++    if (pMask && !UacePrepareCapturePicture(client, pMask, pDst, &originalMask, &status)) {
++        UaceRestoreCapturePicture(pSrc, originalSrc);
++        return status;
++    }
+     CompositePicture(stuff->op,
+                      pSrc,
+                      pMask,
+@@ -701,6 +749,9 @@ ProcRenderComposite(ClientPtr client)
+                      stuff->xMask,
+                      stuff->yMask,
+                      stuff->xDst, stuff->yDst, stuff->width, stuff->height);
++    UaceRestoreCapturePicture(pSrc, originalSrc);
++    if (pMask)
++        UaceRestoreCapturePicture(pMask, originalMask);
+     return Success;
+ }
+ 
+@@ -742,10 +793,14 @@ ProcRenderTrapezoids(ClientPtr client)
+     if (ntraps % sizeof(xTrapezoid))
+         return BadLength;
+     ntraps /= sizeof(xTrapezoid);
++    DrawablePtr original;
++    if (!UacePrepareCapturePicture(client, pSrc, pDst, &original, &rc))
++        return rc;
+     if (ntraps)
+         CompositeTrapezoids(stuff->op, pSrc, pDst, pFormat,
+                             stuff->xSrc, stuff->ySrc,
+                             ntraps, (xTrapezoid *) &stuff[1]);
++    UaceRestoreCapturePicture(pSrc, original);
+     return Success;
+ }
+ 
+@@ -781,10 +836,14 @@ ProcRenderTriangles(ClientPtr client)
+     if (ntris % sizeof(xTriangle))
+         return BadLength;
+     ntris /= sizeof(xTriangle);
++    DrawablePtr original;
++    if (!UacePrepareCapturePicture(client, pSrc, pDst, &original, &rc))
++        return rc;
+     if (ntris)
+         CompositeTriangles(stuff->op, pSrc, pDst, pFormat,
+                            stuff->xSrc, stuff->ySrc,
+                            ntris, (xTriangle *) &stuff[1]);
++    UaceRestoreCapturePicture(pSrc, original);
+     return Success;
+ }
+ 
+@@ -820,10 +879,14 @@ ProcRenderTriStrip(ClientPtr client)
+     if (npoints & 4)
+         return BadLength;
+     npoints >>= 3;
++    DrawablePtr original;
++    if (!UacePrepareCapturePicture(client, pSrc, pDst, &original, &rc))
++        return rc;
+     if (npoints >= 3)
+         CompositeTriStrip(stuff->op, pSrc, pDst, pFormat,
+                           stuff->xSrc, stuff->ySrc,
+                           npoints, (xPointFixed *) &stuff[1]);
++    UaceRestoreCapturePicture(pSrc, original);
+     return Success;
+ }
+ 
+@@ -859,10 +922,14 @@ ProcRenderTriFan(ClientPtr client)
+     if (npoints & 4)
+         return BadLength;
+     npoints >>= 3;
++    DrawablePtr original;
++    if (!UacePrepareCapturePicture(client, pSrc, pDst, &original, &rc))
++        return rc;
+     if (npoints >= 3)
+         CompositeTriFan(stuff->op, pSrc, pDst, pFormat,
+                         stuff->xSrc, stuff->ySrc,
+                         npoints, (xPointFixed *) &stuff[1]);
++    UaceRestoreCapturePicture(pSrc, original);
+     return Success;
+ }
+ 
+@@ -1381,11 +1448,15 @@ ProcRenderCompositeGlyphs(ClientPtr client)
+         goto bail;
+     }
+ 
++    DrawablePtr original;
++    if (!UacePrepareCapturePicture(client, pSrc, pDst, &original, &rc))
++        goto bail;
+     CompositeGlyphs(stuff->op,
+                     pSrc,
+                     pDst,
+                     pFormat,
+                     stuff->xSrc, stuff->ySrc, nlist, listsBase, glyphsBase);
++    UaceRestoreCapturePicture(pSrc, original);
+     rc = Success;
+ 
+  bail:
+@@ -1474,6 +1545,11 @@ ProcRenderCreateCursor(ClientPtr client)
+     VERIFY_PICTURE(pSrc, stuff->src, client, DixReadAccess);
+     if (!pSrc->pDrawable)
+         return BadDrawable;
++    if (UaceWaitForCapture(client, pSrc->pDrawable))
++        return Success;
++    DrawablePtr capture = UaceCaptureDrawable(client, pSrc->pDrawable);
++    if (!capture)
++        return BadAlloc;
+     pScreen = pSrc->pDrawable->pScreen;
+     width = pSrc->pDrawable->width;
+     height = pSrc->pDrawable->height;
+@@ -1505,7 +1581,7 @@ ProcRenderCreateCursor(ClientPtr client)
+                                 IncludeInferiors);
+ 
+     if (pSrc->format == PICT_a8r8g8b8) {
+-        (*pScreen->GetImage) (pSrc->pDrawable,
++        (*pScreen->GetImage) (capture,
+                               0, 0, width, height, ZPixmap,
+                               0xffffffff, (void *) argbbits);
+     }
+@@ -1539,8 +1615,17 @@ ProcRenderCreateCursor(ClientPtr client)
+             return error;
+         }
+         (*pScreen->DestroyPixmap) (pPixmap);
++        DrawablePtr original;
++        if (!UacePrepareCapturePicture(client, pSrc, pPicture, &original, &rc)) {
++            FreePicture(pPicture, 0);
++            free(argbbits);
++            free(srcbits);
++            free(mskbits);
++            return rc;
++        }
+         CompositePicture(PictOpSrc,
+                          pSrc, 0, pPicture, 0, 0, 0, 0, 0, 0, width, height);
++        UaceRestoreCapturePicture(pSrc, original);
+         (*pScreen->GetImage) (pPicture->pDrawable,
+                               0, 0, width, height, ZPixmap,
+                               0xffffffff, (void *) argbbits);
