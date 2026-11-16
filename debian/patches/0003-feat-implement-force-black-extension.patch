@@ -88,10 +88,10 @@ index f15a15a..bca8361 100644
  libXext_la_SOURCES =		$(BUILTIN_SRCS)
 diff --git a/Xext/forceblack.c b/Xext/forceblack.c
 new file mode 100644
-index 0000000..59b679f
+index 0000000..4a1ad4b
 --- /dev/null
 +++ b/Xext/forceblack.c
-@@ -0,0 +1,1103 @@
+@@ -0,0 +1,1227 @@
 +// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 +//
 +// SPDX-License-Identifier: MIT
@@ -188,11 +188,6 @@ index 0000000..59b679f
 +    XID resource;
 +} ForceBlackClientRec, *ForceBlackClientPtr;
 +
-+/* Present queue_vblank / abort_vblank function pointer types (match present_priv.h) */
-+typedef int  (*fb_present_queue_vblank_ptr)(ScreenPtr, WindowPtr, RRCrtcPtr,
-+                                            uint64_t, uint64_t);
-+typedef void (*fb_present_abort_vblank_ptr)(ScreenPtr, WindowPtr, RRCrtcPtr,
-+                                            uint64_t, uint64_t);
 +/* Strategy: binds a blackout method to the hardware it applies to.
 + * Adding a new strategy = define a new ForceBlackStrategyOps, add it to
 + * forceBlackStrategies[].  No other call sites need to change. */
@@ -203,7 +198,6 @@ index 0000000..59b679f
 +    void (*release)(ScreenPtr pScreen);   /* undo apply */
 +    void (*reapply)(ScreenPtr pScreen);   /* re-apply after a modeset */
 +    Bool swallow_all;                     /* swallow ALL SaveScreen/DPMS calls */
-+    Bool redirect_vblank;                 /* redirect vblank to fake timer */
 +    Bool redirect_cursor;                 /* replace cursor with invisible one */
 +} ForceBlackStrategyOps;
 +
@@ -216,8 +210,11 @@ index 0000000..59b679f
 +    RRCrtcSetProcPtr rrCrtcSet;         /* original RandR hook (may be NULL) */
 +    RRCrtcSetGammaProcPtr rrCrtcSetGamma; /* original RandR gamma hook (may be NULL) */
 +    DisplayCursorProcPtr DisplayCursor; /* original DIX cursor hook (may be NULL) */
-+    fb_present_queue_vblank_ptr present_queue_vblank;  /* original Present hook */
-+    fb_present_abort_vblank_ptr present_abort_vblank;  /* original Present hook */
++    present_screen_info_ptr saved_info; /* DDX Present info; set => fake clock */
++    present_screen_info_rec fake_info;  /* copy of DDX info, get_crtc() -> NULL */
++    present_priv_queue_vblank_ptr queue_vblank; /* saved Present queue hook */
++    OsTimerPtr off_timer;               /* deferred DPMS-off (drains hw vblanks) */
++    Bool screen_off;                    /* we drove DPMS off while active */
 +    uint32_t vblank_fps;              /* requested fake vblank rate, 0 = default */
 +    CARD16 *gammaSaved;               /* client ramps: gammaNumCrtcs * 3 * gammaSize */
 +    CARD16 *gammaZeros;               /* 3 * gammaSize zeros, pushed while black */
@@ -243,24 +240,117 @@ index 0000000..59b679f
 +    return 1000000 / fps;
 +}
 +
-+/* Apply vblank_fps to a screen: set fake_interval and flush pending fake
-+ * vblanks so compositors re-queue with the new interval.  Called only
-+ * during activation (forceBlackRecompute), not during hot-update (which
-+ * is disabled to avoid msc discontinuity). */
-+static void
-+forceBlackApplyFps(ScreenPtr pScreen)
++/* Present keeps one clock per screen.  While the DPMS-off strategy is active
++ * the hardware has no vblank left, so Present must run on the fake clock.
++ *
++ * Present selects the fake clock for every primitive as soon as get_crtc()
++ * returns NULL:
++ *   present_scmd.c:251  get_ust_msc  -> present_fake_get_ust_msc()
++ *   present_scmd.c:282  queue_vblank -> present_fake_queue_vblank()
++ *   present_scmd.c:1107 abort_vblank -> present_fake_abort_vblank()
++ *
++ * Redirecting only queue_vblank leaves get_ust_msc on the hardware clock, so
++ * the requested target_msc is a hardware frame number while the completion
++ * timestamp is fake.  present_fake_queue_vblank() then computes
++ *     delay = target_msc * fake_interval - GetTimeInMicros()
++ * where the first term counts from CRTC enable and the second counts from
++ * boot, so delay is always negative.  That takes the synchronous notify
++ * path, which is not safe from present_execute_copy() because Present has
++ * already removed the request from its queues there (present_scmd.c:626-628,
++ * present_execute.c:88-97): present_event_notify() cannot find the event,
++ * the request is re-queued afterwards, and nothing will ever wake it again.
++ *
++ * Switching the whole screen keeps a single clock in charge.  In one clock
++ * domain target_msc == crtc_msc + 1 implies delay >= fake_interval / 2 > 0,
++ * so the synchronous branch is unreachable from the re-queue path.  Flips
++ * degrade to copies for free because present_check_flip() rejects a NULL
++ * crtc (present_scmd.c:135-136). */
++static RRCrtcPtr
++forceBlackGetCrtcNone(WindowPtr window)
 +{
-+    if (FB_PRESENT_KEY == NULL)
++    return NULL;
++}
++
++static int ForceBlackQueueVblank(ScreenPtr screen, WindowPtr window,
++                                 RRCrtcPtr crtc, uint64_t event_id,
++                                 uint64_t msc);
++
++/* Install the fake clock for this screen.  The rate is applied before the
++ * switch: fake_interval is the fake msc unit, and Present re-bases the window
++ * msc offset on the transition (present_scmd.c:298-311), so the new time base
++ * must be in place before the first request is translated. */
++static void
++forceBlackFakeClockOn(ScreenPtr pScreen)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++    present_screen_priv_ptr psp;
++
++    if (FB_PRESENT_KEY == NULL || priv->saved_info)
 +        return;
 +
-+    present_screen_priv_ptr psp = (present_screen_priv_ptr)
++    psp = (present_screen_priv_ptr)
++        dixLookupPrivate(&pScreen->devPrivates, FB_PRESENT_KEY);
++    if (!psp || !psp->info)
++        return;
++
++    /* Fake vblanks queued at the old rate report msc on the old scale. */
++    present_fake_flush_all(pScreen);
++
++    psp->fake_interval = forceBlackFpsToInterval(priv->vblank_fps);
++
++    priv->fake_info = *psp->info;
++    priv->fake_info.get_crtc = forceBlackGetCrtcNone;
++    priv->saved_info = psp->info;
++    psp->info = &priv->fake_info;
++
++    if (psp->queue_vblank) {
++        priv->queue_vblank = psp->queue_vblank;
++        psp->queue_vblank = ForceBlackQueueVblank;
++    }
++}
++
++/* Hand the screen back to the hardware clock.  On the normal release path the
++ * pending fake vblanks are completed first; during shutdown only the pointers
++ * are restored, because Present may already be halfway torn down. */
++static void
++forceBlackFakeClockOff(ScreenPtr pScreen, Bool complete_pending)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++    present_screen_priv_ptr psp;
++
++    if (!priv->saved_info || FB_PRESENT_KEY == NULL)
++        return;
++
++    psp = (present_screen_priv_ptr)
 +        dixLookupPrivate(&pScreen->devPrivates, FB_PRESENT_KEY);
 +    if (!psp)
 +        return;
 +
-+    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
-+    psp->fake_interval = forceBlackFpsToInterval(priv->vblank_fps);
-+    present_fake_flush_all(pScreen);
++    if (complete_pending)
++        present_fake_flush_all(pScreen);
++
++    if (priv->queue_vblank) {
++        psp->queue_vblank = priv->queue_vblank;
++        priv->queue_vblank = NULL;
++    }
++    psp->info = priv->saved_info;
++    priv->saved_info = NULL;
++}
++
++/* Requests that pin an explicit CRTC bypass the get_crtc() switch, because
++ * Present dispatches queue_vblank on the crtc argument, not on get_crtc().
++ * An off CRTC has no vblank to deliver, so refuse the request instead:
++ * Present treats a failed re-queue as "present now" (present_execute.c:62-68
++ * and 88-97).  This never feeds a hardware msc into the fake clock. */
++static int
++ForceBlackQueueVblank(ScreenPtr screen, WindowPtr window, RRCrtcPtr crtc,
++                      uint64_t event_id, uint64_t msc)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(screen);
++
++    if (priv->saved_info && crtc)
++        return BadAlloc;
++    return priv->queue_vblank(screen, window, crtc, event_id, msc);
 +}
 +
 +/* Forward */
@@ -327,6 +417,7 @@ index 0000000..59b679f
 +    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
 +    forceBlackPresentReset(pScreen);
 +
++    priv->screen_off = TRUE;
 +    if (priv->DPMS)
 +        priv->DPMS(pScreen, DPMSModeOff);
 +    else
@@ -356,6 +447,68 @@ index 0000000..59b679f
 +     * are rare and the extra wakeups are negligible. */
 +    if (FB_PRESENT_KEY != NULL)
 +        present_fake_flush_all(pScreen);
++    priv->screen_off = FALSE;
++}
++
++/* Turning the CRTC off stops hardware vblank.  A Present request handed to
++ * the DDX just before the clock switch would then never complete, so keep the
++ * link alive for a few frames after the switch; requests created afterwards
++ * already use the fake clock, and a request that re-queues inside this window
++ * is completed by ForceBlackQueueVblank().  50ms covers one hardware frame
++ * down to 20Hz, so the accepted trade-off is at most 50ms of extra local
++ * output per activation. */
++#define FORCEBLACK_DPMS_OFF_DELAY_MS 50
++
++static CARD32
++forceBlackDpmsOffTimer(OsTimerPtr timer, CARD32 now, void *arg)
++{
++    ScreenPtr pScreen = arg;
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++
++    priv->off_timer = NULL;
++    TimerFree(timer);           /* DoTimer() does not free a 0 return for us */
++    if (priv->active)
++        forceBlackScreenOff(pScreen);
++    return 0;
++}
++
++static void
++forceBlackArmDpmsOff(ScreenPtr pScreen)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++
++    if (priv->off_timer)
++        return;                 /* already pending: keep the original deadline */
++
++    priv->off_timer = TimerSet(NULL, 0, FORCEBLACK_DPMS_OFF_DELAY_MS,
++                               forceBlackDpmsOffTimer, pScreen);
++    if (!priv->off_timer)
++        forceBlackScreenOff(pScreen);   /* no timer: black out right away */
++}
++
++static void
++forceBlackCancelDpmsOff(ScreenPtr pScreen)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++
++    if (priv->off_timer) {
++        TimerFree(priv->off_timer);
++        priv->off_timer = NULL;
++    }
++}
++
++/* After a modeset the CRTC is on again.  If the blackout was already applied,
++ * re-apply it now; otherwise keep the pending deadline, so a client that
++ * modesets in a loop cannot keep the local screen visible. */
++static void
++forceBlackDpmsReapply(ScreenPtr pScreen)
++{
++    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
++
++    if (priv->screen_off)
++        forceBlackScreenOff(pScreen);
++    else
++        forceBlackArmDpmsOff(pScreen);
 +}
 +
 +/* ------------------------------------------------------------------ */
@@ -437,9 +590,14 @@ index 0000000..59b679f
 +
 +    if (!priv->gammaZeros || !pScrPriv)
 +        return;
-+    for (i = 0; i < priv->gammaNumCrtcs && i < pScrPriv->numCrtcs; i++)
-+        if (pScrPriv->crtcs[i]->gammaSize == priv->gammaSize)
-+            forceBlackPushRamp(pScreen, pScrPriv->crtcs[i], priv->gammaZeros);
++    for (i = 0; i < priv->gammaNumCrtcs && i < pScrPriv->numCrtcs; i++) {
++        RRCrtcPtr crtc = pScrPriv->crtcs[i];
++
++        if (crtc->gammaSize != priv->gammaSize)
++            continue;
++        if (!forceBlackPushRamp(pScreen, crtc, priv->gammaZeros))
++            ErrorF("FORCE-BLACK: failed to re-apply gamma ramp on CRTC %d\n", i);
++    }
 +}
 +
 +static void
@@ -651,7 +809,6 @@ index 0000000..59b679f
 +    .release         = forceBlackGammaRelease,
 +    .reapply         = forceBlackRepushZeros,
 +    .swallow_all     = TRUE,   /* CRTC must stay on */
-+    .redirect_vblank = FALSE,  /* hardware vblank keeps running */
 +    .redirect_cursor = TRUE,   /* cursor plane not affected by ramp */
 +};
 +
@@ -666,20 +823,20 @@ index 0000000..59b679f
 +static Bool
 +forceBlackDpmsApply(ScreenPtr pScreen)
 +{
-+    /* Override present fake vblank interval while active.
-+     * present_fake_screen_init sets 1Hz for hardware-vblank screens, which
-+     * would make compositors stall at ~1fps.  fake_interval is NOT restored
-+     * after release (compositors use hardware vblank; the 60Hz value only
-+     * affects rare off-screen fake vblank requests). */
-+    forceBlackApplyFps(pScreen);
-+    forceBlackScreenOff(pScreen);
++    /* Switch Present to the fake clock *before* the CRTC goes away: from then
++     * on no request is handed to hardware that is about to lose its vblank,
++     * and a single clock is in charge for the whole blackout. */
++    forceBlackFakeClockOn(pScreen);
++    forceBlackArmDpmsOff(pScreen);
 +    return TRUE;
 +}
 +
 +static void
 +forceBlackDpmsRelease(ScreenPtr pScreen)
 +{
-+    forceBlackScreenOn(pScreen);
++    forceBlackCancelDpmsOff(pScreen);
++    forceBlackScreenOn(pScreen);            /* relight + flush fake vblanks */
++    forceBlackFakeClockOff(pScreen, FALSE);
 +}
 +
 +static const ForceBlackStrategyOps forceBlackDpmsStrategy = {
@@ -687,9 +844,8 @@ index 0000000..59b679f
 +    .detect          = forceBlackDpmsDetect,
 +    .apply           = forceBlackDpmsApply,
 +    .release         = forceBlackDpmsRelease,
-+    .reapply         = forceBlackScreenOff,
++    .reapply         = forceBlackDpmsReapply,
 +    .swallow_all     = FALSE,  /* only swallow unblank */
-+    .redirect_vblank = TRUE,   /* hardware vblank stops → use fake timer */
 +    .redirect_cursor = FALSE,
 +};
 +
@@ -756,33 +912,6 @@ index 0000000..59b679f
 +    return ret;
 +}
 +
-+/* Wrapped Present queue_vblank: while active, CRTC is off and hardware vblank
-+ * events won't fire.  Redirect to present_fake_queue_vblank (timer-based)
-+ * so compositors like the compositor keep receiving vblank notifications at ~60Hz. */
-+static int
-+ForceBlackPresentQueueVblank(ScreenPtr screen, WindowPtr window,
-+                             RRCrtcPtr crtc, uint64_t event_id, uint64_t msc)
-+{
-+    ForceBlackScreenPtr priv = GetFBPriv(screen);
-+
-+    if (priv->active && priv->strategy && priv->strategy->redirect_vblank)
-+        return present_fake_queue_vblank(screen, event_id, msc);
-+    return priv->present_queue_vblank(screen, window, crtc, event_id, msc);
-+}
-+
-+static void
-+ForceBlackPresentAbortVblank(ScreenPtr screen, WindowPtr window,
-+                              RRCrtcPtr crtc, uint64_t event_id, uint64_t msc)
-+{
-+    ForceBlackScreenPtr priv = GetFBPriv(screen);
-+
-+    if (priv->active && priv->strategy && priv->strategy->redirect_vblank) {
-+        present_fake_abort_vblank(screen, event_id, msc);
-+        return;
-+    }
-+    priv->present_abort_vblank(screen, window, crtc, event_id, msc);
-+}
-+
 +/* Resource delete callback: a client released or disconnected. */
 +static int
 +ForceBlackFreeClient(void *value, XID id)
@@ -837,13 +966,22 @@ index 0000000..59b679f
 +            priv->active = FALSE;       /* force recompute to re-apply */
 +            forceBlackRecompute(pScreen);
 +            if (!priv->active) {
-+                /* New method apply() failed: restore old method and
-+                 * re-apply the old strategy so the screen stays blacked.
-+                 * Restoring old_method also ensures a retry with the
-+                 * failed method re-enters the switch path instead of
-+                 * hitting the same-method early return at line 727. */
++                /* New method apply() failed: restore the old method and try
++                 * to re-apply it.  Keeping old_method also ensures a retry
++                 * with the failed method re-enters the switch path instead of
++                 * hitting the same-method early return. */
 +                entry->method = old_method;
 +                forceBlackRecompute(pScreen);
++                if (!priv->active) {
++                    /* The rollback failed as well: the old blackout is gone,
++                     * so the claim would otherwise stay in the list with no
++                     * blackout behind it, and a later Set(TRUE) with the same
++                     * method would return Success without applying anything.
++                     * Drop the claim; FreeResource() unlinks and frees it. */
++                    ErrorF("FORCE-BLACK: method %d and rollback to %d both failed, dropping claim\n",
++                           method, old_method);
++                    FreeResource(entry->resource, RT_NONE);
++                }
 +                return BadMatch;
 +            }
 +        } else {
@@ -1071,19 +1209,14 @@ index 0000000..59b679f
 +        if (priv->rrCrtcSetGamma)
 +            pScrPriv->rrCrtcSetGamma = priv->rrCrtcSetGamma;
 +    }
-+    if (FB_PRESENT_KEY != NULL && priv->present_queue_vblank) {
-+        present_screen_priv_ptr psp = (present_screen_priv_ptr)
-+            dixLookupPrivate(&pScreen->devPrivates, FB_PRESENT_KEY);
-+        if (psp) {
-+            psp->queue_vblank = priv->present_queue_vblank;
-+            psp->abort_vblank = priv->present_abort_vblank;
-+        }
-+    }
 +    if (priv->strategy) {
 +        priv->active = FALSE;
 +        priv->strategy->release(pScreen);
 +        priv->strategy = NULL;
 +    }
++    forceBlackCancelDpmsOff(pScreen);
++    if (FB_PRESENT_KEY != NULL)
++        forceBlackFakeClockOff(pScreen, FALSE);
 +    if (priv->blankCursor) {
 +        FreeCursor(priv->blankCursor, None);
 +        priv->blankCursor = NULL;
@@ -1169,21 +1302,12 @@ index 0000000..59b679f
 +            }
 +        }
 +
-+        /* Wrap Present queue_vblank/abort_vblank to redirect to fake vblank
-+         * (timer-based) while active, since hardware vblank stops on DPMS-off. */
-+        priv->present_queue_vblank = NULL;
-+        priv->present_abort_vblank = NULL;
-+        if (FB_PRESENT_KEY != NULL) {
-+            present_screen_priv_ptr psp =
-+                (present_screen_priv_ptr)
-+                dixLookupPrivate(&pScreen->devPrivates, FB_PRESENT_KEY);
-+            if (psp && psp->queue_vblank) {
-+                priv->present_queue_vblank = psp->queue_vblank;
-+                psp->queue_vblank = ForceBlackPresentQueueVblank;
-+                priv->present_abort_vblank = psp->abort_vblank;
-+                psp->abort_vblank = ForceBlackPresentAbortVblank;
-+            }
-+        }
++        /* The Present clock switch is installed on demand by the DPMS-off
++         * strategy, so nothing to wrap here. */
++        priv->saved_info = NULL;
++        priv->queue_vblank = NULL;
++        priv->off_timer = NULL;
++        priv->screen_off = FALSE;
 +    }
 +
 +    extEntry = AddExtension(FORCEBLACK_NAME, 0, 0,
