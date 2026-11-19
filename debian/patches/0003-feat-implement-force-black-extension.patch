@@ -88,10 +88,10 @@ index f15a15a..bca8361 100644
  libXext_la_SOURCES =		$(BUILTIN_SRCS)
 diff --git a/Xext/forceblack.c b/Xext/forceblack.c
 new file mode 100644
-index 0000000..9c4979a
+index 0000000..65c2f53
 --- /dev/null
 +++ b/Xext/forceblack.c
-@@ -0,0 +1,1395 @@
+@@ -0,0 +1,1405 @@
 +// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 +//
 +// SPDX-License-Identifier: MIT
@@ -175,6 +175,16 @@ index 0000000..9c4979a
 +/* Weak reference to Present's private key — same pattern as RandR. */
 +extern DevPrivateKeyRec present_screen_private_key __attribute__((weak));
 +#define FB_PRESENT_KEY (&present_screen_private_key)
++
++/* A non-NULL key only means the symbol linked: the owning extension still has
++ * to register it.  RandR registers rrPrivKeyRec in RRScreenInit(), which
++ * Xnest/Xdmx never call, and dixLookupPrivate() asserts on a key that was
++ * never registered (abort in ForceBlackExtensionInit). */
++static inline Bool
++fbPrivKeyReady(DevPrivateKey key)
++{
++    return key != NULL && dixPrivateKeyRegistered(key);
++}
 +
 +#include "present_priv.h"
 +#include <X11/extensions/dpmsconst.h>
@@ -447,7 +457,7 @@ index 0000000..9c4979a
 +    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
 +    present_screen_priv_ptr psp;
 +
-+    if (FB_PRESENT_KEY == NULL || priv->saved_info)
++    if (!fbPrivKeyReady(FB_PRESENT_KEY) || priv->saved_info)
 +        return;
 +
 +    psp = (present_screen_priv_ptr)
@@ -480,7 +490,7 @@ index 0000000..9c4979a
 +    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
 +    present_screen_priv_ptr psp;
 +
-+    if (!priv->saved_info || FB_PRESENT_KEY == NULL)
++    if (!priv->saved_info || !fbPrivKeyReady(FB_PRESENT_KEY))
 +        return;
 +
 +    psp = (present_screen_priv_ptr)
@@ -607,7 +617,7 @@ index 0000000..9c4979a
 +     * vblank and do not go through the fake path.  The client-requested rate
 +     * only affects future fake vblank requests (off-screen windows), which
 +     * are rare and the extra wakeups are negligible. */
-+    if (FB_PRESENT_KEY != NULL)
++    if (fbPrivKeyReady(FB_PRESENT_KEY))
 +        present_fake_flush_all(pScreen);
 +    priv->screen_off = FALSE;
 +}
@@ -680,7 +690,7 @@ index 0000000..9c4979a
 +static rrScrPrivPtr
 +forceBlackRandRPriv(ScreenPtr pScreen)
 +{
-+    if (FB_RR_KEY == NULL)
++    if (!fbPrivKeyReady(FB_RR_KEY))
 +        return NULL;
 +    return (rrScrPrivPtr) dixLookupPrivate(&pScreen->devPrivates, FB_RR_KEY);
 +}
@@ -932,7 +942,7 @@ index 0000000..9c4979a
 +    ForceBlackScreenPtr priv = GetFBPriv(pScreen);
 +
 +    /* Re-fetch the RandR hooks if they were NULL at init time. */
-+    if (!priv->rrCrtcSetGamma && FB_RR_KEY != NULL) {
++    if (!priv->rrCrtcSetGamma && fbPrivKeyReady(FB_RR_KEY)) {
 +        rrScrPrivPtr pScrPriv = (rrScrPrivPtr)
 +            dixLookupPrivate(&pScreen->devPrivates, FB_RR_KEY);
 +
@@ -1377,7 +1387,7 @@ index 0000000..9c4979a
 +        priv->strategy = NULL;
 +    }
 +    forceBlackCancelDpmsOff(pScreen);
-+    if (FB_PRESENT_KEY != NULL)
++    if (fbPrivKeyReady(FB_PRESENT_KEY))
 +        forceBlackFakeClockOff(pScreen, FALSE);
 +    if (priv->blankCursor) {
 +        FreeCursor(priv->blankCursor, None);
@@ -1457,7 +1467,7 @@ index 0000000..9c4979a
 +         * hard link dependency on librandr. */
 +        priv->rrCrtcSet = NULL;
 +        priv->rrCrtcSetGamma = NULL;
-+        if (FB_RR_KEY != NULL) {
++        if (fbPrivKeyReady(FB_RR_KEY)) {
 +            rrScrPrivPtr pScrPriv = (rrScrPrivPtr)
 +                dixLookupPrivate(&pScreen->devPrivates, FB_RR_KEY);
 +            if (pScrPriv && pScrPriv->rrCrtcSet) {
@@ -1773,7 +1783,7 @@ index a98ae60..73034b9 100644
  present_fake_screen_init(ScreenPtr screen);
  
 diff --git a/record/record.c b/record/record.c
-index e123867..2305296 100644
+index e123867..d29b7c3 100644
 --- a/record/record.c
 +++ b/record/record.c
 @@ -45,6 +45,8 @@ and Jim Haggerty of Metheus.
@@ -1785,7 +1795,33 @@ index e123867..2305296 100644
  
  #include <stdio.h>
  #include <assert.h>
-@@ -665,6 +667,10 @@ RecordADeliveredEventOrError(CallbackListPtr *pcbl, void *nulldata,
+@@ -510,6 +512,10 @@ RecordARequest(ClientPtr client)
+     majorop = stuff->reqType;
+     for (i = 0; i < numEnabledContexts; i++) {
+         pContext = ppAllContexts[i];
++        /* Same rule as in RecordADeviceEvent: a recording client without a
++         * FORCE-BLACK claim gets nothing while the session is blacked out. */
++        if (ForceBlackDeniesClient(pContext->pRecordingClient))
++            continue;
+         pRCAP = RecordFindClientOnContext(pContext, client->clientAsMask, NULL);
+         if (pRCAP && pRCAP->pRequestMajorOpSet &&
+             RecordIsMemberOfSet(pRCAP->pRequestMajorOpSet, majorop)) {
+@@ -585,6 +591,14 @@ RecordAReply(CallbackListPtr *pcbl, void *nulldata, void *calldata)
+ 
+     for (eci = 0; eci < numEnabledContexts; eci++) {
+         pContext = ppAllContexts[eci];
++        /* Same rule as in RecordADeviceEvent: a recording client without a
++         * FORCE-BLACK claim gets nothing while the session is blacked out.
++         * Drop a half-recorded continuation too, so the rest of that reply is
++         * not glued onto the next one once the claim is released. */
++        if (ForceBlackDeniesClient(pContext->pRecordingClient)) {
++            pContext->continuedReply = 0;
++            continue;
++        }
+         pRCAP = RecordFindClientOnContext(pContext, client->clientAsMask, NULL);
+         if (pRCAP) {
+             int majorop = client->majorOp;
+@@ -665,6 +679,10 @@ RecordADeliveredEventOrError(CallbackListPtr *pcbl, void *nulldata,
  
      for (eci = 0; eci < numEnabledContexts; eci++) {
          pContext = ppAllContexts[eci];
@@ -1796,7 +1832,7 @@ index e123867..2305296 100644
          pRCAP = RecordFindClientOnContext(pContext, pClient->clientAsMask,
                                            NULL);
          if (pRCAP && (pRCAP->pDeliveredEventSet || pRCAP->pErrorSet)) {
-@@ -774,6 +780,11 @@ RecordADeviceEvent(CallbackListPtr *pcbl, void *nulldata, void *calldata)
+@@ -774,6 +792,11 @@ RecordADeviceEvent(CallbackListPtr *pcbl, void *nulldata, void *calldata)
  
      for (eci = 0; eci < numEnabledContexts; eci++) {
          pContext = ppAllContexts[eci];
@@ -1809,7 +1845,7 @@ index e123867..2305296 100644
              if (pRCAP->pDeviceEventSet) {
                  int count;
 diff --git a/xkb/xkb.c b/xkb/xkb.c
-index 4df45d3..0cac4cf 100644
+index 4df45d3..e9419be 100644
 --- a/xkb/xkb.c
 +++ b/xkb/xkb.c
 @@ -38,6 +38,7 @@ THE USE OR PERFORMANCE OF THIS SOFTWARE.
@@ -1820,7 +1856,7 @@ index 4df45d3..0cac4cf 100644
  #include "xkb.h"
  #include "protocol-versions.h"
  
-@@ -608,6 +609,18 @@ ProcXkbGetState(ClientPtr client)
+@@ -608,6 +609,19 @@ ProcXkbGetState(ClientPtr client)
          .compatState = xkb->compat_state,
          .ptrBtnState = xkb->ptr_buttons
      };
@@ -1834,6 +1870,7 @@ index 4df45d3..0cac4cf 100644
 +        rep.baseMods = 0;
 +        rep.latchedMods = 0;
 +        rep.lockedMods = 0;
++        rep.compatState = 0;
 +        rep.ptrBtnState = 0;
 +    }
      if (client->swapped) {
