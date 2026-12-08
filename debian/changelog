@@ -1,3 +1,17 @@
+xorg-server (2:21.1.16-1deepin21) unstable; urgency=medium
+
+  * feat(capture): Use compositor-provided secure frames for X11
+    capture. Keep existing GLX, DRI2 and DRI3 capture handles masked
+    across protection changes and compositor restarts (PMS: BUG-378621).
+  * feat(force-black): Add client-controlled screen blackout with DPMS
+    and gamma LUT modes. Keep desktop rendering active during blackout
+    (PMS: TASK-394569, BUG-381173, BUG-383331).
+  * fix(force-black): Restrict physical input and input-state reads to
+    clients holding a blackout claim, and fix extension initialization
+    on nested X servers (PMS: TASK-398815).
+
+ -- lijunjie <lijunjie@uniontech.com>  Tue, 08 Dec 2026 20:19:14 +0800
+
 xorg-server (2:21.1.16-1deepin20) unstable; urgency=medium
 
   * fix(randr): correctness fixes for the meeting privacy view, found by
