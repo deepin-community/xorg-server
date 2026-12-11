@@ -50,3 +50,4 @@ CVE-2026-109904.patch
 CVE-2026-109094.patch
 102-fix-373551.patch
 0003-feat-implement-force-black-extension.patch
+0004-fix-meeting-privacy-secondary-card.patch
