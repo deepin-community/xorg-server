@@ -1,3 +1,11 @@
+xorg-server (2:21.1.16-1deepin22) unstable; urgency=medium
+
+  * fix(randr): Show one secondary screen card in display settings while
+    meeting privacy is active. Notify RandR clients when the view changes
+    so display settings refresh the enabled screen (PMS: BUG-385341).
+
+ -- 胡力文 <151860361+TudouXiang@users.noreply.github.com>  Fri, 11 Dec 2026 10:45:00 +0800
+
 xorg-server (2:21.1.16-1deepin21) unstable; urgency=medium
 
   * feat(capture): Use compositor-provided secure frames for X11

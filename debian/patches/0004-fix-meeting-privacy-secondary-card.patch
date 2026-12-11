@@ -1,0 +1,451 @@
+Description: Show one secondary screen card during meeting privacy
+ Keep connected desktop connectors visible, with one logical CRTC assigned
+ to the selected meeting output. Notify RandR clients when the privacy view
+ changes so display settings refresh the list of enabled screens.
+ .
+ The logical screen retains the existing anchor geometry for window
+ placement and capture.
+Origin: local
+Forwarded: https://github.com/deepin-community/xorg-server/pull/58
+---
+--- a/dix/dispatch.c
++++ b/dix/dispatch.c
+@@ -3068,8 +3068,6 @@
+     return (pSel->client == client);
+ }
+ 
+-#define MEETING_PRIVACY_MODE_ATOM "_DEEPIN_NET_MIRROR_MODE"
+-
+ /* Set by the window manager through _DEEPIN_NET_MIRROR_MODE on the root
+  * window, 0 = off. */
+ Bool
+--- a/dix/dispatch.h
++++ b/dix/dispatch.h
+@@ -158,6 +158,8 @@
+         const BoxRec *imageBox, xRectangle *rect, unsigned int bgPixel,
+         unsigned int lockPixel);
+ 
++#define MEETING_PRIVACY_MODE_ATOM "_DEEPIN_NET_MIRROR_MODE"
++
+ /* The view itself lives in randr, dix/dispatch.c includes randrstr.h. */
+ Bool MeetingPrivacyModeEnabled(ScreenPtr pScreen);
+ Bool MeetingPrivacyViewActive(ClientPtr client, ScreenPtr pScreen);
+--- a/dix/property.c
++++ b/dix/property.c
+@@ -262,6 +262,11 @@
+     int sizeInBytes, totalSize, rc;
+     unsigned char *data;
+     Mask access_mode;
++    ScreenPtr pScreen = pWin->drawable.pScreen;
++    Bool privacyProperty = pScreen && pWin == pScreen->root &&
++        property == MakeAtom(MEETING_PRIVACY_MODE_ATOM,
++                             sizeof(MEETING_PRIVACY_MODE_ATOM) - 1, FALSE);
++    Bool privacyEnabled;
+ 
+     sizeInBytes = format >> 3;
+     totalSize = len * sizeInBytes;
+@@ -269,6 +274,7 @@
+ 
+     /* first see if property already exists */
+     rc = dixLookupProperty(&pProp, pWin, property, pClient, access_mode);
++    privacyEnabled = privacyProperty && MeetingPrivacyModeEnabled(pScreen);
+ 
+     if (rc == BadMatch) {       /* just add to list */
+         if (!pWin->optional && !MakeWindowOptional(pWin))
+@@ -367,6 +373,9 @@
+ 
+     if (sendevent)
+         deliverPropertyNotifyEvent(pWin, PropertyNewValue, pProp);
++
++    if (privacyProperty && MeetingPrivacyModeEnabled(pScreen) != privacyEnabled)
++        RRMeetingPrivacyTopologyChanged(pScreen);
+ 
+     return Success;
+ }
+--- a/randr/randr.c
++++ b/randr/randr.c
+@@ -478,7 +478,7 @@
+ }
+ 
+ static int
+-TellChanged(WindowPtr pWin, void *value)
++TellChanged(WindowPtr pWin, void *changedScreen)
+ {
+     RREventPtr *pHead, pRREvent;
+     ClientPtr client;
+@@ -501,6 +501,10 @@
+ 
+         if (pRREvent->mask & RRScreenChangeNotifyMask)
+             RRDeliverScreenEvent(client, pWin, pScreen);
++
++        /* A view change only invalidates the clients' topology cache. */
++        if (!changedScreen)
++            continue;
+ 
+         if (pRREvent->mask & RRCrtcChangeNotifyMask) {
+             for (i = 0; i < pScrPriv->numCrtcs; i++) {
+@@ -567,6 +571,33 @@
+         }
+     }
+     return WT_WALKCHILDREN;
++}
++
++void
++RRMeetingPrivacyTopologyChanged(ScreenPtr pScreen)
++{
++    rrScrPrivPtr pScrPriv;
++    TimeStamp *configTime;
++
++    if (pScreen->isGPU)
++        pScreen = pScreen->current_primary;
++    if (!pScreen || !pScreen->root)
++        return;
++    pScrPriv = rrGetScrPriv(pScreen);
++    if (!pScrPriv)
++        return;
++
++    /* Clients use ConfigTimestamp to detect changes within the same tick. */
++    configTime = &pScrPriv->lastConfigTime;
++    UpdateCurrentTimeIf();
++    if (CompareTimeStamps(currentTime, *configTime) == LATER &&
++        currentTime.milliseconds != configTime->milliseconds) {
++        *configTime = currentTime;
++    }
++    else if (++configTime->milliseconds == 0) {
++        configTime->months++;
++    }
++    WalkTree(pScreen, TellChanged, NULL);
+ }
+ 
+ void
+--- a/randr/randrstr.h
++++ b/randr/randrstr.h
+@@ -581,6 +581,9 @@
+ extern _X_EXPORT void
+  RRTellChanged(ScreenPtr pScreen);
+ 
++void
++RRMeetingPrivacyTopologyChanged(ScreenPtr pScreen);
++
+ /*
+  * Poll the driver for changed information
+  */
+@@ -1114,6 +1117,10 @@
+  RRWriteModeInfo(xRRModeInfo *info, CARD8 *name, RRModePtr mode, Bool swapped);
+ extern _X_EXPORT Bool
+  RRPrivacyCrtcHidden(ClientPtr client, RRCrtcPtr crtc);
++extern _X_EXPORT RROutputPtr
++ RRPrivacyMeetingOutput(ScreenPtr pScreen);
++extern _X_EXPORT RRCrtcPtr
++ RRPrivacyOutputCrtc(ClientPtr client, RROutputPtr output);
+ extern _X_EXPORT Bool
+  RRPrivacyOutputHidden(ClientPtr client, RROutputPtr output);
+ extern _X_EXPORT RRModePtr *
+--- a/randr/rrmeetingprivacy.c
++++ b/randr/rrmeetingprivacy.c
+@@ -215,6 +215,63 @@
+     return crtc != view.crtc;
+ }
+ 
++/* A connector a restricted client may still be told about: a desktop output
++ * that is plugged in.  An unplugged connector keeps its name, EDID and mode
++ * list in RandR, and the view has no reason to hand those out. */
++static Bool
++rrPrivacyOutputAvailable(RROutputPtr output)
++{
++    return output && !output->nonDesktop && !RROutputIsLeased(output) &&
++        output->connection == RR_Connected;
++}
++
++/* Use an active secondary output to identify the logical meeting screen.
++ * Keep the anchor CRTC so the geometry still matches windows and input. */
++static RROutputPtr
++rrPrivacyMeetingOutput(ScreenPtr pScreen, RROutputPtr anchor)
++{
++    rrScrPriv(pScreen);
++    int i;
++
++    for (i = 0; i < pScrPriv->numOutputs; ++i) {
++        RROutputPtr output = pScrPriv->outputs[i];
++
++        if (output != anchor && rrPrivacyOutputAvailable(output) &&
++            output->crtc && output->crtc->mode)
++            return output;
++    }
++    return rrPrivacyOutputAvailable(anchor) ? anchor : NULL;
++}
++
++RROutputPtr
++RRPrivacyMeetingOutput(ScreenPtr pScreen)
++{
++    RRPrivacyView view;
++
++    if (!rrPrivacyView(pScreen, &view))
++        return NULL;
++    return rrPrivacyMeetingOutput(pScreen, view.output);
++}
++
++/* The CRTC the view hands to @p output, or NULL when the view gives it none.
++ * A restricted client reads this instead of the output's own CRTC, which
++ * would describe a layout it is not shown. */
++RRCrtcPtr
++RRPrivacyOutputCrtc(ClientPtr client, RROutputPtr output)
++{
++    RRPrivacyView view;
++
++    if (!MeetingPrivacyViewActive(client, output->pScreen))
++        return output->crtc;
++    if (!rrPrivacyView(output->pScreen, &view))
++        return NULL;
++
++    return rrPrivacyMeetingOutput(output->pScreen, view.output) == output ? view.crtc : NULL;
++}
++
++/* A connector can be enumerated even when the restricted view assigns it no
++ * CRTC. Display settings use the connected outputs to expose the multi-display
++ * section and only the active output to build its screen card. */
+ Bool
+ RRPrivacyOutputHidden(ClientPtr client, RROutputPtr output)
+ {
+@@ -225,7 +282,7 @@
+         return FALSE;
+     if (!rrPrivacyView(output->pScreen, &view))
+         return TRUE;
+-    return output != view.output;
++    return !rrPrivacyOutputAvailable(output);
+ }
+ 
+ /* Modes the view advertises: the modes of its output plus the mode its CRTC
+--- a/randr/rrscreen.c
++++ b/randr/rrscreen.c
+@@ -537,7 +537,6 @@
+     xRRModeInfo *modeinfos;
+     CARD8 *names;
+     RRCrtcPtr viewCrtc;
+-    RROutputPtr viewOutput;
+     Bool privacy = FALSE;
+ 
+     REQUEST_SIZE_MATCH(xRRGetScreenResourcesReq);
+@@ -553,7 +552,7 @@
+             return BadAlloc;
+ 
+     if (MeetingPrivacyViewActive(client, pScreen)) {
+-        if (!RRPrivacyAnchor(pScreen, &viewCrtc, &viewOutput, NULL))
++        if (!RRPrivacyAnchor(pScreen, &viewCrtc, NULL, NULL))
+             return BadMatch;
+         privacy = TRUE;
+     }
+@@ -585,14 +584,17 @@
+         RROutputPtr primaryOutput = pScrPriv->primaryOutput;
+         int numCrtcs = pScrPriv->numCrtcs;
+         int numOutputs = pScrPriv->numOutputs;
++        int outputIndex = 0;
+ 
+         if (privacy) {
+             crtcList = &viewCrtc;
+             numCrtcs = 1;
+-            outputList = viewOutput ? &viewOutput : NULL;
+-            numOutputs = viewOutput ? 1 : 0;
++            numOutputs = 0;
++            for (i = 0; i < pScrPriv->numOutputs; i++)
++                if (!RRPrivacyOutputHidden(client, outputList[i]))
++                    numOutputs++;
+             primaryOutput = NULL;
+-            modes = RRPrivacyModes(viewOutput, viewCrtc, &num_modes);
++            modes = RRPrivacyModes(NULL, viewCrtc, &num_modes);
+         }
+         else
+             modes = RRModesForScreen(pScreen, &num_modes);
+@@ -653,10 +655,13 @@
+                 swapl(&crtcs[i + has_primary]);
+         }
+ 
+-        for (i = 0; i < numOutputs; i++) {
+-            outputs[i] = outputList[i]->id;
++        for (i = 0; i < pScrPriv->numOutputs; i++) {
++            if (privacy && RRPrivacyOutputHidden(client, outputList[i]))
++                continue;
++            outputs[outputIndex] = outputList[i]->id;
+             if (client->swapped)
+-                swapl(&outputs[i]);
++                swapl(&outputs[outputIndex]);
++            outputIndex++;
+         }
+ 
+         for (i = 0; i < num_modes; i++) {
+--- a/randr/rroutput.c
++++ b/randr/rroutput.c
+@@ -345,7 +345,7 @@
+         return;
+ 
+     rrScrPriv(pScreen);
+-    RRCrtcPtr crtc = output->crtc;
++    RRCrtcPtr crtc = RRPrivacyOutputCrtc(client, output);
+     RRModePtr mode = crtc ? crtc->mode : NULL;
+ 
+     xRROutputChangeNotifyEvent oe = {
+@@ -465,7 +465,7 @@
+     RROutput *clones;
+     char *name;
+     int i;
+-    Bool leased;
++    Bool leased, privacy;
+ 
+     REQUEST_SIZE_MATCH(xRRGetOutputInfoReq);
+     VERIFY_RR_OUTPUT(stuff->output, output, DixReadAccess);
+@@ -478,25 +478,34 @@
+     pScreen = output->pScreen;
+     pScrPriv = rrGetScrPriv(pScreen);
+ 
+-    if (leased) {
++    privacy = MeetingPrivacyViewActive(client, pScreen);
++    if (leased || privacy) {
++        RRCrtcPtr crtc = NULL;
++        RRCrtcPtr anchor = NULL;
++
++        if (privacy) {
++            crtc = RRPrivacyOutputCrtc(client, output);
++            if (!RRPrivacyAnchor(pScreen, &anchor, NULL, NULL))
++                return BadMatch;
++        }
+         rep = (xRRGetOutputInfoReply) {
+             .type = X_Reply,
+             .status = RRSetConfigSuccess,
+             .sequenceNumber = client->sequence,
+             .length = bytes_to_int32(OutputInfoExtra),
+             .timestamp = pScrPriv->lastSetTime.milliseconds,
+-            .crtc = None,
+-            .mmWidth = 0,
+-            .mmHeight = 0,
+-            .connection = RR_Disconnected,
+-            .subpixelOrder = SubPixelUnknown,
+-            .nCrtcs = 0,
+-            .nModes = 0,
++            .crtc = crtc ? crtc->id : None,
++            .mmWidth = privacy ? output->mmWidth : 0,
++            .mmHeight = privacy ? output->mmHeight : 0,
++            .connection = privacy ? RR_Connected : RR_Disconnected,
++            .subpixelOrder = privacy ? output->subpixelOrder : SubPixelUnknown,
++            .nCrtcs = crtc != NULL,
++            .nModes = anchor != NULL,
+             .nPreferred = 0,
+             .nClones = 0,
+             .nameLength = output->nameLength
+         };
+-        extraLen = bytes_to_int32(rep.nameLength) << 2;
++        extraLen = (rep.nCrtcs + rep.nModes + bytes_to_int32(rep.nameLength)) << 2;
+         if (extraLen) {
+             rep.length += bytes_to_int32(extraLen);
+             extra = calloc(1, extraLen);
+@@ -506,7 +515,19 @@
+         else
+             extra = NULL;
+ 
+-        name = (char *) extra;
++        crtcs = (RRCrtc *) extra;
++        modes = (RRMode *) (crtcs + rep.nCrtcs);
++        if (crtc) {
++            crtcs[0] = crtc->id;
++            if (client->swapped)
++                swapl(&crtcs[0]);
++        }
++        if (anchor) {
++            modes[0] = anchor->mode->mode.id;
++            if (client->swapped)
++                swapl(&modes[0]);
++        }
++        name = (char *) (modes + rep.nModes);
+     } else {
+         rep = (xRRGetOutputInfoReply) {
+             .type = X_Reply,
+@@ -676,12 +697,10 @@
+     if (pScrPriv)
+         primary = pScrPriv->primaryOutput;
+ 
+-    /* Meeting privacy: the only output the client may know about is the view's
+-     * one, the primary output itself can be hidden */
+-    if (MeetingPrivacyViewActive(client, pWin->drawable.pScreen)) {
+-        if (!RRPrivacyAnchor(pWin->drawable.pScreen, NULL, &primary, NULL))
+-            primary = NULL;
+-    }
++    /* Meeting privacy: the output that names the view is primary here, the
++     * real primary output itself can be hidden */
++    if (MeetingPrivacyViewActive(client, pWin->drawable.pScreen))
++        primary = RRPrivacyMeetingOutput(pWin->drawable.pScreen);
+ 
+     rep = (xRRGetOutputPrimaryReply) {
+         .type = X_Reply,
+--- a/randr/rrcrtc.c
++++ b/randr/rrcrtc.c
+@@ -1209,9 +1209,14 @@
+             rep.width = width;
+             rep.height = height;
+         }
++        rep.mode = mode ? mode->mode.id : 0;
++        rep.rotation = crtc->rotation;
++        rep.rotations = crtc->rotations;
++
+         /* the privacy view is a single screen anchored at the origin */
+         if (MeetingPrivacyViewActive(client, pScreen)) {
+             BoxRec view;
++            RROutputPtr meetingOutput = RRPrivacyMeetingOutput(pScreen);
+ 
+             if (RRPrivacyViewBox(pScreen, &view)) {
+                 rep.x = 0;
+@@ -1219,11 +1224,24 @@
+                 rep.width = view.x2 - view.x1;
+                 rep.height = view.y2 - view.y1;
+             }
+-        }
+-
+-        rep.mode = mode ? mode->mode.id : 0;
+-        rep.rotation = crtc->rotation;
+-        rep.rotations = crtc->rotations;
++
++            rep.nOutput = rep.nPossibleOutput = meetingOutput != NULL;
++            rep.length = rep.nOutput + rep.nPossibleOutput;
++            extraLen = rep.length << 2;
++            if (meetingOutput) {
++                RROutput outputId = meetingOutput->id;
++
++                extra = malloc(extraLen);
++                if (!extra)
++                    return BadAlloc;
++                if (client->swapped)
++                    swapl(&outputId);
++                outputs = (RROutput *) extra;
++                outputs[0] = outputs[1] = outputId;
++            }
++            goto reply;
++        }
++
+         /* Meeting privacy: a hidden output is not enumerated, so the reply
+          * must not name it either */
+         rep.nOutput = 0;
+@@ -1278,6 +1296,7 @@
+         }
+     }
+ 
++ reply:
+     if (client->swapped) {
+         swaps(&rep.sequenceNumber);
+         swapl(&rep.length);
+--- a/randr/rrproperty.c
++++ b/randr/rrproperty.c
+@@ -21,6 +21,7 @@
+  */
+ 
+ #include "randrstr.h"
++#include "../dix/dispatch.h"
+ #include "propertyst.h"
+ #include "swaprep.h"
+ #include <X11/Xatom.h>
+@@ -631,6 +632,8 @@
+     VERIFY_RR_OUTPUT(stuff->output, output,
+                      stuff->delete ? DixWriteAccess : DixReadAccess);
+ 
++    if (stuff->delete && MeetingPrivacyViewActive(client, output->pScreen))
++        return BadAccess;
+     if (RRPrivacyOutputHidden(client, output))
+         return BadMatch;
+ 
