@@ -1,3 +1,12 @@
+xorg-server (2:21.1.16-1deepin23) unstable; urgency=medium
+
+  * feat(randr): Show one secondary screen card in display settings
+    during X11 meeting privacy. Refresh the screen list when the view
+    is enabled or disabled and preserve the primary screen geometry
+    for window placement and capture.
+
+ -- 胡力文 <151860361+TudouXiang@users.noreply.github.com>  Thu, 17 Dec 2026 10:41:18 +0800
+
 xorg-server (2:21.1.16-1deepin22) unstable; urgency=medium
 
   * fix(meeting-privacy): Guard ConnectionInfo before copying the
