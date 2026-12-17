@@ -1,3 +1,12 @@
+xorg-server (2:21.1.16-1deepin22) unstable; urgency=medium
+
+  * fix(meeting-privacy): Guard ConnectionInfo before copying the
+    connection setup block in SendConnSetup. This avoids a fortified
+    memcpy() NULL-source error under LTO in the unit-test link, which
+    never calls CreateConnectionBlock().
+
+ -- lichenggang <lichenggang@uniontech.com>  Thu, 17 Dec 2026 09:55:49 +0800
+
 xorg-server (2:21.1.16-1deepin21) unstable; urgency=medium
 
   * feat(capture): Use compositor-provided secure frames for X11

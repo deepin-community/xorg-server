@@ -1,0 +1,24 @@
+Description: Guard ConnectionInfo before copying the privacy setup block
+ The meeting privacy view patch copies ConnectionInfo into a private
+ connection setup block in SendConnSetup().  The unit tests link the
+ server with LTO but never call CreateConnectionBlock(), so GCC can
+ prove ConnectionInfo is still NULL at the fortified memcpy() and the
+ tests link fails with -Werror=nonnull.  Return BadAlloc when
+ ConnectionInfo has not been initialized; real servers always
+ initialize it before accepting clients.
+Author: lichenggang <lichenggang@uniontech.com>
+Origin: local
+Forwarded: no
+Last-Update: 2026-12-17
+---
+--- a/dix/dispatch.c
++++ b/dix/dispatch.c
+@@ -4805,6 +4805,8 @@ SendConnSetup(ClientPtr client, const char *reason)
+     }
+ 
+     numScreens = screenInfo.numScreens;
++    if (!ConnectionInfo)
++        return BadAlloc;
+     lConnectionInfo = ConnectionInfo;
+ 
+     /* The setup block carries the screen size, patch a private copy. */
