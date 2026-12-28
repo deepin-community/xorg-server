@@ -103,7 +103,10 @@ expect "mode off: _NET_DESKTOP_GEOMETRY reports the layout" \
 expect "mode off: another client's window is readable" \
     "$("$probe" getimage "$window")" ALLOWED
 
-"$probe" prop 1
+expect "mode off: another client cannot turn the view on" \
+    "$("$probe" prop 1)" "DENIED(code=10)"
+expect "mode off: the window manager turns the view on" \
+    "$("$probe" wmprop 1)" ALLOWED
 # libX11 drops the BadAccess raised by GetImage, so this asserts that the read
 # is refused (no image) rather than the error code the client can see.
 expect_denied "mode on: another client's window is refused" \
@@ -180,7 +183,23 @@ expect "mode on: _NET_WORKAREA keeps a left strut" \
 expect "mode on: _NET_WORKAREA keeps a top strut" \
     "$("$probe" getwork)" "0,50 1920x1030"
 
-"$probe" prop 0
+# The switch belongs to the window manager: no plain client can change,
+# delete, take or rotate the root property that carries it.
+expect "mode on: another client cannot turn the view off" \
+    "$("$probe" prop 0)" "DENIED(code=10)"
+expect "mode on: another client cannot delete the mode property" \
+    "$("$probe" delprop)" "DENIED(code=10)"
+# The delete flag turns the read into a write; libX11 reports the refused
+# GetProperty as status 1 instead of handing BadAccess to the error handler,
+# so the refusal is asserted through the exit status only.
+expect_denied "mode on: another client cannot read the property with delete set" \
+    "$probe" stealprop
+expect "mode on: another client cannot rotate the mode property" \
+    "$("$probe" rotate)" "DENIED(code=10)"
+expect "mode on: the view stays on after the refused writes" \
+    "$("$probe" screen)" "255 0 0"
+expect "mode on: the window manager turns the view off" \
+    "$("$probe" wmprop 0)" ALLOWED
 expect "mode off again: another client's window is readable" \
     "$("$probe" getimage "$window")" ALLOWED
 
@@ -188,7 +207,8 @@ expect "mode off again: another client's window is readable" \
 # RandR has no CRTC left, so nothing about the layout the view was cut out of
 # may reach a restricted client.
 xrandr --output screen --off 2>/dev/null || true
-"$probe" prop 1
+expect "no view: the window manager turns the view on" \
+    "$("$probe" wmprop 1)" ALLOWED
 expect "no view: a screen read is erased" "$("$probe" screen)" "0 0 0"
 expect "no view: a recorder read is erased" "$("$probe" shm)" "0 0 0"
 expect_refused "no view: _NET_DESKTOP_GEOMETRY does not leak the layout" \
@@ -196,6 +216,7 @@ expect_refused "no view: _NET_DESKTOP_GEOMETRY does not leak the layout" \
 expect_refused "no view: _NET_WORKAREA does not leak the layout" \
     "$probe" getwork
 expect_denied "no view: RandR refuses to describe the screen" xrandr --query
-"$probe" prop 0
+expect "no view: the window manager turns the view off" \
+    "$("$probe" wmprop 0)" ALLOWED
 
 exit "$fail"
