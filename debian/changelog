@@ -1,3 +1,14 @@
+xorg-server (2:21.1.16-1deepin24) unstable; urgency=medium
+
+  * fix(cve): Restrict writing the meeting privacy mode property to the
+    window manager. A plain local X11 client could clear
+    _DEEPIN_NET_MIRROR_MODE on the root window, turn the meeting privacy
+    view off and read the protected screen content again (CWE-284). The
+    property may now only be changed, deleted or rotated by the client
+    holding the WM_S<n> selection, or by the server itself.
+
+ -- 爱折腾的小竹同学 <justforlxz@gmail.com>  Mon, 28 Dec 2026 18:54:40 +0800
+
 xorg-server (2:21.1.16-1deepin23) unstable; urgency=medium
 
   * feat(randr): Show one secondary screen card in display settings

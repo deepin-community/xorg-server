@@ -4,7 +4,12 @@
  *   probe wm                hold the WM_Sn selection, map a window, print its
  *                           id, stay alive
  *   probe wmgetimage W      become the window manager and read W
- *   probe prop V            set _DEEPIN_NET_MIRROR_MODE on the root window
+ *   probe prop V            try to set _DEEPIN_NET_MIRROR_MODE as a plain
+ *                           client, print ALLOWED/DENIED
+ *   probe wmprop V          become the window manager and set it
+ *   probe delprop           try to delete it as a plain client
+ *   probe stealprop         try to read it with delete set as a plain client
+ *   probe rotate            try to rotate it with another root property
  *   probe getimage W|root [xy]   read 16x16 pixels, print ALLOWED/DENIED
  *   probe own [xy]          map a window of our own and read it back
  *   probe screen [X Y [xy]] read 16x16 pixels of the painted root window
@@ -48,6 +53,37 @@ report(int code)
     }
     printf("DENIED(code=%d)\n", code);
     return 1;
+}
+
+/* Take the WM_Sn selection over: the window manager is the only client the
+ * server lets through to the meeting privacy switch. */
+static int
+becomeWindowManager(Display *dpy, Window root)
+{
+    char name[32];
+    Atom wm;
+
+    snprintf(name, sizeof(name), "WM_S%d", DefaultScreen(dpy));
+    wm = XInternAtom(dpy, name, False);
+    XSetSelectionOwner(dpy, wm, root, CurrentTime);
+    XSync(dpy, False);
+    if (XGetSelectionOwner(dpy, wm) != root) {
+        fprintf(stderr, "probe: cannot become the window manager\n");
+        return 0;
+    }
+    return 1;
+}
+
+static int
+setMirrorMode(Display *dpy, Window root, long value)
+{
+    Atom atom = XInternAtom(dpy, "_DEEPIN_NET_MIRROR_MODE", False);
+
+    lastError = 0;
+    XChangeProperty(dpy, root, atom, XA_CARDINAL, 32, PropModeReplace,
+                    (unsigned char *) &value, 1);
+    XSync(dpy, False);
+    return report(lastError);
 }
 
 static int
@@ -185,18 +221,10 @@ main(int argc, char **argv)
     XSetErrorHandler(onError);
 
     if (argc > 1 && !strcmp(argv[1], "wm")) {
-        char name[32];
-        Atom wm;
         Window win;
 
-        snprintf(name, sizeof(name), "WM_S%d", DefaultScreen(dpy));
-        wm = XInternAtom(dpy, name, False);
-        XSetSelectionOwner(dpy, wm, root, CurrentTime);
-        XSync(dpy, False);
-        if (XGetSelectionOwner(dpy, wm) != root) {
-            fprintf(stderr, "probe: cannot become the window manager\n");
+        if (!becomeWindowManager(dpy, root))
             return 2;
-        }
         win = XCreateSimpleWindow(dpy, root, 0, 0, 200, 200, 0, 0, 0xffffff);
         XMapWindow(dpy, win);
         XSync(dpy, False);
@@ -209,29 +237,62 @@ main(int argc, char **argv)
     /* The window manager is exempt from the privacy view: take the selection
      * over and read what a plain client may not read. */
     if (argc > 2 && !strcmp(argv[1], "wmgetimage")) {
-        char name[32];
-        Atom wm;
         Window win = (Window) strtoul(argv[2], NULL, 0);
 
-        snprintf(name, sizeof(name), "WM_S%d", DefaultScreen(dpy));
-        wm = XInternAtom(dpy, name, False);
-        XSetSelectionOwner(dpy, wm, root, CurrentTime);
-        XSync(dpy, False);
-        if (XGetSelectionOwner(dpy, wm) != root) {
-            fprintf(stderr, "probe: cannot become the window manager\n");
+        if (!becomeWindowManager(dpy, root))
             return 2;
-        }
         return report(readWindow(dpy, win, ZPixmap));
     }
 
-    if (argc > 2 && !strcmp(argv[1], "prop")) {
-        Atom atom = XInternAtom(dpy, "_DEEPIN_NET_MIRROR_MODE", False);
-        long value = atol(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "prop"))
+        return setMirrorMode(dpy, root, atol(argv[2]));
 
-        XChangeProperty(dpy, root, atom, XA_CARDINAL, 32, PropModeReplace,
-                        (unsigned char *) &value, 1);
+    if (argc > 2 && !strcmp(argv[1], "wmprop")) {
+        if (!becomeWindowManager(dpy, root))
+            return 2;
+        return setMirrorMode(dpy, root, atol(argv[2]));
+    }
+
+    if (argc > 1 && !strcmp(argv[1], "delprop")) {
+        Atom atom = XInternAtom(dpy, "_DEEPIN_NET_MIRROR_MODE", False);
+
+        lastError = 0;
+        XDeleteProperty(dpy, root, atom);
         XSync(dpy, False);
-        return 0;
+        return report(lastError);
+    }
+
+    if (argc > 1 && !strcmp(argv[1], "stealprop")) {
+        Atom atom = XInternAtom(dpy, "_DEEPIN_NET_MIRROR_MODE", False);
+        Atom type;
+        int format;
+        unsigned long count, after;
+        unsigned char *data = NULL;
+        int status;
+
+        /* Xlib reports a refused GetProperty as status 1 and does not hand
+         * the error code over to the error handler. */
+        status = XGetWindowProperty(dpy, root, atom, 0, 1, True, XA_CARDINAL,
+                                    &type, &format, &count, &after, &data);
+        if (data)
+            XFree(data);
+        XSync(dpy, False);
+        return report(status == Success ? 0 : status);
+    }
+
+    if (argc > 1 && !strcmp(argv[1], "rotate")) {
+        Atom atoms[2];
+        long zero = 0;
+
+        atoms[0] = XInternAtom(dpy, "_DEEPIN_NET_MIRROR_MODE", False);
+        atoms[1] = XInternAtom(dpy, "_DEEPIN_TEST_ROTATE", False);
+        XChangeProperty(dpy, root, atoms[1], XA_CARDINAL, 32, PropModeReplace,
+                        (unsigned char *) &zero, 1);
+        XSync(dpy, False);
+        lastError = 0;
+        XRotateWindowProperties(dpy, root, atoms, 2, 1);
+        XSync(dpy, False);
+        return report(lastError);
     }
 
     if (argc > 2 && !strcmp(argv[1], "getimage")) {
@@ -391,7 +452,8 @@ main(int argc, char **argv)
         return 0;
     }
 
-    fprintf(stderr, "usage: probe wm | wmgetimage W | prop V | getimage W|root [xy] |"
+    fprintf(stderr, "usage: probe wm | wmgetimage W | prop V | wmprop V |"
+            " delprop | stealprop | rotate | getimage W|root [xy] |"
             " own [xy] | screen [X Y [xy]] | shm [X Y [xy]] | copyarea S |"
             " copyplane S | geom | attrs | setnet W H | getnet |"
             " setwork X Y W H | getwork\n");

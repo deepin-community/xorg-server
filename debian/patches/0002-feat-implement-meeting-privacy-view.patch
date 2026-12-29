@@ -661,7 +661,51 @@ Index: xorg-server/dix/property.c
  
  /*****************************************************************
   * Property Stuff
-@@ -261,6 +262,11 @@
+@@ -129,6 +130,30 @@
+     DeliverEvents(pWin, &event, 1, (WindowPtr) NULL);
+ }
+ 
++/* _DEEPIN_NET_MIRROR_MODE is the meeting privacy switch the window manager
++ * keeps on the root window.  Every other client is restricted by the view,
++ * so only the window manager may change, delete or rotate the property: a
++ * plain client clearing it would turn the view off and read the protected
++ * screen content again. */
++static Bool
++privacyPropertyWritable(ClientPtr client, WindowPtr pWin, Atom property)
++{
++    ScreenPtr pScreen;
++
++    if (!client || client == serverClient || !pWin)
++        return TRUE;
++
++    pScreen = pWin->drawable.pScreen;
++    if (!pScreen || pWin != pScreen->root)
++        return TRUE;
++
++    if (property != MakeAtom(MEETING_PRIVACY_MODE_ATOM,
++                             sizeof(MEETING_PRIVACY_MODE_ATOM) - 1, FALSE))
++        return TRUE;
++
++    return IsClientWindowManager(client, pScreen);
++}
++
+ int
+ ProcRotateProperties(ClientPtr client)
+ {
+@@ -166,6 +191,12 @@
+                 goto out;
+             }
+ 
++        if (!privacyPropertyWritable(client, pWin, atoms[i])) {
++            rc = BadAccess;
++            client->errorValue = atoms[i];
++            goto out;
++        }
++
+         rc = dixLookupProperty(&pProp, pWin, atoms[i], client,
+                                DixReadAccess | DixWriteAccess);
+         if (rc != Success)
+@@ -261,6 +292,16 @@
      int sizeInBytes, totalSize, rc;
      unsigned char *data;
      Mask access_mode;
@@ -670,10 +714,15 @@ Index: xorg-server/dix/property.c
 +        property == MakeAtom(MEETING_PRIVACY_MODE_ATOM,
 +                             sizeof(MEETING_PRIVACY_MODE_ATOM) - 1, FALSE);
 +    Bool privacyEnabled;
++
++    if (!privacyPropertyWritable(pClient, pWin, property)) {
++        pClient->errorValue = property;
++        return BadAccess;
++    }
  
      sizeInBytes = format >> 3;
      totalSize = len * sizeInBytes;
-@@ -268,6 +274,7 @@
+@@ -268,6 +309,7 @@
  
      /* first see if property already exists */
      rc = dixLookupProperty(&pProp, pWin, property, pClient, access_mode);
@@ -681,7 +730,7 @@ Index: xorg-server/dix/property.c
  
      if (rc == BadMatch) {       /* just add to list */
          if (!pWin->optional && !MakeWindowOptional(pWin))
-@@ -367,6 +374,9 @@
+@@ -367,6 +409,9 @@
      if (sendevent)
          deliverPropertyNotifyEvent(pWin, PropertyNewValue, pProp);
  
@@ -691,7 +740,19 @@ Index: xorg-server/dix/property.c
      return Success;
  }
  
-@@ -444,6 +454,92 @@
+@@ -376,6 +421,11 @@
+     PropertyPtr pProp, prevProp;
+     int rc;
+ 
++    if (!privacyPropertyWritable(client, pWin, propName)) {
++        client->errorValue = propName;
++        return BadAccess;
++    }
++
+     rc = dixLookupProperty(&pProp, pWin, propName, client, DixDestroyAccess);
+     if (rc == BadMatch)
+         return Success;         /* Succeed if property does not exist */
+@@ -444,6 +494,92 @@
   *    deleted from the window and a PropertyNotify event is generated on the
   *    window.
   *****************/
@@ -784,7 +845,20 @@ Index: xorg-server/dix/property.c
  
  int
  ProcGetProperty(ClientPtr client)
-@@ -504,6 +600,41 @@
+@@ -480,6 +616,12 @@
+         return BadAtom;
+     }
+ 
++    if (stuff->delete &&
++        !privacyPropertyWritable(client, pWin, stuff->property)) {
++        client->errorValue = stuff->property;
++        return BadAccess;
++    }
++
+     rc = dixLookupProperty(&pProp, pWin, stuff->property, client, prop_mode);
+     if (rc == BadMatch)
+         return NullPropertyReply(client, None, 0);
+@@ -504,6 +646,41 @@
          return Success;
      }
  
